@@ -4,17 +4,19 @@ import {
   BookOpenCheck,
   Check,
   CheckCircle2,
+  FileText,
   KeyRound,
   Lock,
   LogOut,
   MessageSquareText,
+  Printer,
   RefreshCw,
   Sparkles,
   Target,
   TrendingUp,
 } from 'lucide-react';
 import { api, type StudentDashboardResponse } from '../api';
-import type { GeneralNoteItem, StudentResultItem } from '../types';
+import type { GeneralNoteItem, StudentReportItem, StudentResultItem } from '../types';
 import { MasteryBadge } from '../components/MasteryBadge';
 import { Modal } from '../components/Modal';
 import { ProgressChart } from '../components/ProgressChart';
@@ -28,6 +30,7 @@ import {
   getScoreBarColor,
   getScoreColorClass,
 } from '../utils/format';
+import { openPrintableReport } from '../utils/printReport';
 
 interface StudentPortalProps {
   onLogout: () => void;
@@ -37,7 +40,7 @@ interface StudentPortalProps {
 export const StudentPortal: React.FC<StudentPortalProps> = ({ onLogout, notify }) => {
   const [data, setData] = useState<StudentDashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'assessments' | 'notes'>('assessments');
+  const [activeTab, setActiveTab] = useState<'assessments' | 'reports' | 'notes'>('assessments');
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
 
   // Reflection editor state (keyed by "result:<id>" or "note:<id>")
@@ -119,6 +122,24 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ onLogout, notify }
     () => (data?.notes ?? []).filter((n) => !n.student_read_at).length,
     [data]
   );
+  const unreadReports = useMemo(
+    () => (data?.reports ?? []).filter((r) => !r.student_read_at).length,
+    [data]
+  );
+
+  const handleAcknowledgeReport = async (rep: StudentReportItem) => {
+    const key = `report:${rep.id}`;
+    setSavingAckKey(key);
+    try {
+      await api.acknowledgeReport(rep.id);
+      notify('success', 'Report marked as read.');
+      await loadDashboard();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not update.');
+    } finally {
+      setSavingAckKey(null);
+    }
+  };
 
   const handleAcknowledgeResult = async (item: StudentResultItem, reflection?: string) => {
     const key = `result:${item.entry_id}`;
@@ -185,8 +206,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ onLogout, notify }
     );
   }
 
-  const { student, settings, results, notes } = data;
-  const totalUnread = unreadAssessments + unreadNotes;
+  const { student, settings, results, notes, reports = [] } = data;
+  const totalUnread = unreadAssessments + unreadNotes + unreadReports;
 
   return (
     <div className="min-h-screen bg-[#F6F7F9] pb-16">
@@ -317,9 +338,9 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ onLogout, notify }
           </section>
         )}
 
-        {/* Section Switch (only shown if teacher notes exist) */}
-        {notes.length > 0 && (
-          <div className="flex items-center gap-1 self-start rounded-xl bg-slate-200/70 p-1 sm:inline-flex">
+        {/* Section Switch (shown when reports or teacher notes exist) */}
+        {(reports.length > 0 || notes.length > 0) && (
+          <div className="flex flex-wrap items-center gap-1 self-start rounded-xl bg-slate-200/70 p-1 sm:inline-flex">
             <button
               type="button"
               onClick={() => setActiveTab('assessments')}
@@ -336,22 +357,43 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ onLogout, notify }
                 </span>
               )}
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('notes')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                activeTab === 'notes'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Teacher Notes ({notes.length})
-              {unreadNotes > 0 && (
-                <span className="font-mono-num rounded-full bg-[#9B1C2E] px-1.5 py-0.2 text-[10px] text-white">
-                  {unreadNotes}
-                </span>
-              )}
-            </button>
+            {reports.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('reports')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  activeTab === 'reports'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                Term Reports ({reports.length})
+                {unreadReports > 0 && (
+                  <span className="font-mono-num rounded-full bg-[#9B1C2E] px-1.5 py-0.2 text-[10px] text-white">
+                    {unreadReports}
+                  </span>
+                )}
+              </button>
+            )}
+            {notes.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('notes')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  activeTab === 'notes'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Teacher Notes ({notes.length})
+                {unreadNotes > 0 && (
+                  <span className="font-mono-num rounded-full bg-[#9B1C2E] px-1.5 py-0.2 text-[10px] text-white">
+                    {unreadNotes}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
         )}
 
@@ -608,6 +650,165 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ onLogout, notify }
                 })}
               </div>
             )}
+          </section>
+        ) : activeTab === 'reports' ? (
+          /* Published Term Reports */
+          <section className="space-y-4">
+            {reports.map((rep) => {
+              const isUnread = !rep.student_read_at;
+              const habits = [
+                rep.effort_rating ? { label: 'Effort', value: rep.effort_rating } : null,
+                rep.homework_rating ? { label: 'Homework', value: rep.homework_rating } : null,
+                rep.participation_rating
+                  ? { label: 'Participation', value: rep.participation_rating }
+                  : null,
+              ].filter((h): h is { label: string; value: string } => h !== null);
+
+              return (
+                <article
+                  key={rep.id}
+                  className={`rounded-2xl bg-white p-6 ring-1 ${
+                    isUnread
+                      ? 'ring-[#9B1C2E]/25 shadow-[0_8px_28px_-14px_rgba(155,28,46,0.22)]'
+                      : 'ring-slate-900/[0.06]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                          {rep.term}
+                        </span>
+                        <span className="text-xs text-slate-400">
+                          Updated {formatShortDate(rep.updated_at)}
+                        </span>
+                        {isUnread && (
+                          <span className="rounded-full bg-[#9B1C2E]/10 px-2 py-0.5 text-[11px] font-semibold text-[#9B1C2E]">
+                            New Report
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="font-display mt-2 text-lg font-bold text-slate-900">
+                        {rep.title}
+                      </h3>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openPrintableReport({
+                          schoolName: settings.teacherName,
+                          portalName: settings.portalName,
+                          studentName: student.name,
+                          studentCode: student.student_code,
+                          className: student.class_name,
+                          term: rep.term,
+                          title: rep.title,
+                          summary: rep.summary,
+                          strengths: rep.strengths,
+                          growthAreas: rep.growth_areas,
+                          recommendations: rep.recommendations,
+                          effortRating: rep.effort_rating,
+                          homeworkRating: rep.homework_rating,
+                          participationRating: rep.participation_rating,
+                          showGradeBands: settings.showGradeBands,
+                          results,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200/80"
+                    >
+                      <Printer className="h-3.5 w-3.5" />
+                      Print / Save PDF
+                    </button>
+                  </div>
+
+                  {habits.length > 0 && (
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      {habits.map((h) => (
+                        <div
+                          key={h.label}
+                          className="rounded-xl bg-slate-50 px-3 py-1.5 text-xs ring-1 ring-slate-200/70"
+                        >
+                          <span className="text-slate-400">{h.label}: </span>
+                          <span className="font-semibold text-slate-800">{h.value}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="mt-4 rounded-xl border-l-[3px] border-[#9B1C2E] bg-slate-50/90 px-4 py-3.5">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Teacher Report
+                    </p>
+                    <p className="mt-1.5 whitespace-pre-line text-sm leading-relaxed text-slate-800">
+                      {rep.summary}
+                    </p>
+                  </div>
+
+                  {(rep.strengths || rep.growth_areas) && (
+                    <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {rep.strengths && (
+                        <div className="rounded-xl bg-emerald-50/55 px-3.5 py-3 ring-1 ring-emerald-200/60">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
+                            <Sparkles className="h-3.5 w-3.5" />
+                            Key Strengths
+                          </div>
+                          <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-emerald-950/90">
+                            {rep.strengths}
+                          </p>
+                        </div>
+                      )}
+                      {rep.growth_areas && (
+                        <div className="rounded-xl bg-amber-50/60 px-3.5 py-3 ring-1 ring-amber-200/70">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                            <Target className="h-3.5 w-3.5" />
+                            Areas for Growth
+                          </div>
+                          <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-amber-950/90">
+                            {rep.growth_areas}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {rep.recommendations && (
+                    <div className="mt-3.5 rounded-xl bg-slate-50 px-3.5 py-3 ring-1 ring-slate-200/70">
+                      <p className="text-xs font-semibold text-slate-700">
+                        Recommendations for Next Term
+                      </p>
+                      <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-slate-600">
+                        {rep.recommendations}
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3.5">
+                    {rep.student_read_at ? (
+                      <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Read {formatDayMonth(rep.student_read_at)}
+                      </span>
+                    ) : (
+                      <span className="text-xs text-slate-400">
+                        Click once you have reviewed your term report.
+                      </span>
+                    )}
+                    {isUnread && (
+                      <button
+                        type="button"
+                        disabled={savingAckKey === `report:${rep.id}`}
+                        onClick={() => handleAcknowledgeReport(rep)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        Mark as Read
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
           </section>
         ) : (
           /* General Teacher Notes */

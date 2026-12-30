@@ -8,6 +8,13 @@ export interface PublicSettings {
   showDemoHint: boolean;
 }
 
+export interface AiStatus {
+  configured: boolean;
+  source: 'settings' | 'secret' | 'none';
+  keyPreview: string | null;
+  model: string;
+}
+
 export interface StudentSummary {
   id: number;
   class_id: number;
@@ -15,6 +22,7 @@ export interface StudentSummary {
   year_level: string;
   student_code: string;
   name: string;
+  pronouns?: string;
   active: number;
 }
 
@@ -79,6 +87,36 @@ export interface GeneralNoteItem {
   updated_at: string;
 }
 
+export interface StudentReportItem {
+  id: number;
+  student_id?: number;
+  term: string;
+  title: string;
+  summary: string;
+  strengths: string;
+  growth_areas: string;
+  recommendations: string;
+  effort_rating: string;
+  homework_rating: string;
+  participation_rating: string;
+  teacher_inputs?: string;
+  tone?: string;
+  model_used?: string;
+  published?: number;
+  student_read_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TeacherReportRow extends StudentReportItem {
+  student_id: number;
+  student_name: string;
+  student_code: string;
+  class_id: number;
+  class_name: string;
+  published: number;
+}
+
 export interface TeacherStudentRow {
   id: number;
   class_id: number;
@@ -86,12 +124,15 @@ export interface TeacherStudentRow {
   year_level: string;
   student_code: string;
   name: string;
+  pronouns?: string;
   active: number;
   created_at: string;
   graded_count: number;
   avg_percentage: number | null;
   unread_count: number;
   notes_count: number;
+  reports_count?: number;
+  latest_report_published?: number | null;
 }
 
 export interface TeacherAssessmentRow {
@@ -144,10 +185,12 @@ export interface CommentTemplate {
 
 export interface TeacherOverview {
   settings: PublicSettings;
+  ai: AiStatus;
   classes: ClassRecord[];
   students: TeacherStudentRow[];
   assessments: TeacherAssessmentRow[];
   templates: CommentTemplate[];
+  reports: TeacherReportRow[];
   stats: {
     activeStudents: number;
     totalAssessments: number;

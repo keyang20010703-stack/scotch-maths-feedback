@@ -26,13 +26,15 @@ A clean, private student assessment score and feedback portal built for a Scotch
   - Personal average, published assessment count, and unread feedback indicator
   - Personal score progression chart (SVG)
   - Clean assessment cards showing score, percentage, optional letter grade, progress badge, teacher feedback, *What Went Well*, and *Focus for Next Time*
+  - Published **Term Reports** tab with print / Save as PDF report card layout
   - Mark as Read + optional private reflection/goal reply to the teacher
   - Private Teacher Notes tab & self-service Change PIN
 - **Teacher Portal** (`Teacher Passcode`)
-  - **Assessments**: Create/edit assessments, Draft vs Published toggle, **Split Marking & Feedback Workspace** (`Ctrl+Enter` Save & Next Student), **Quick Score Sheet** for fast bulk score entry, 1-click Maths Comment Bank chips, and CSV export
+  - **Assessments**: Create/edit assessments, Draft vs Published toggle, **Split Marking & Feedback Workspace** (`Ctrl+Enter` Save & Next Student), 1-click **Draft with Gemini** assistant, **Quick Score Sheet** for fast bulk score entry, 1-click Maths Comment Bank chips, and CSV export
   - **Students**: Class filter, individual student profile & score trend chart, private general progress notes, add single student, bulk import with auto-generated unique 4-digit PINs + downloadable Login Slips CSV, 1-click PIN reset, class management
+  - **AI Reports (Gemini)**: Synthesise any student's term scores, comments, and classroom habits (Effort, Homework, Participation) into an Australian-English formal school report using your own Gemini API quota (`@google/genai` Interactions API with `store: false` privacy), edit, 1-click copy, print/PDF, and optionally publish privately to the student
   - **Comments**: Customizable reusable Maths feedback snippets (*Feedback*, *What Went Well*, *Next Steps*)
-  - **Settings**: Branding, sign-in privacy toggles, letter grade display toggle, teacher passcode change, and full JSON backup export
+  - **Settings**: Gemini API key & model selection (`gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`) with connection test, branding, sign-in privacy toggles, letter grade display toggle, teacher passcode change, and full JSON backup export (excludes PIN hashes & API keys)
 
 ## Local Development
 

@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api';
 import type {
+  AiStatus,
   ClassRecord,
   CommentTemplate,
   PublicSettings,
@@ -24,6 +25,8 @@ interface AssessmentsTabProps {
   assessments: TeacherAssessmentRow[];
   templates: CommentTemplate[];
   settings: PublicSettings;
+  ai: AiStatus;
+  onOpenSettings: () => void;
   selectedClassId: number | 'all';
   openAssessmentId: number | null;
   onOpenAssessment: (id: number | null) => void;
@@ -45,6 +48,8 @@ export const AssessmentsTab: React.FC<AssessmentsTabProps> = ({
   assessments,
   templates,
   settings,
+  ai,
+  onOpenSettings,
   selectedClassId,
   openAssessmentId,
   onOpenAssessment,
@@ -184,6 +189,8 @@ export const AssessmentsTab: React.FC<AssessmentsTabProps> = ({
           assessmentId={openAssessmentId}
           templates={templates}
           settings={settings}
+          ai={ai}
+          onOpenSettings={onOpenSettings}
           onBack={() => onOpenAssessment(null)}
           onEditAssessment={(a) => openEditModal(a)}
           onDeleted={async () => {

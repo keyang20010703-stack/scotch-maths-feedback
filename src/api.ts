@@ -1,10 +1,12 @@
 import type {
+  AiStatus,
   AuthState,
   ClassRecord,
   GeneralNoteItem,
   MarkingEntryRow,
   PublicSettings,
   RosterItem,
+  StudentReportItem,
   StudentResultItem,
   StudentSummary,
   TeacherAssessmentRow,
@@ -21,6 +23,7 @@ export interface StudentDashboardResponse {
   settings: PublicSettings;
   results: StudentResultItem[];
   notes: GeneralNoteItem[];
+  reports: StudentReportItem[];
 }
 
 export interface AssessmentDetailResponse {
@@ -32,6 +35,7 @@ export interface StudentProfileResponse {
   student: StudentSummary;
   results: StudentResultItem[];
   notes: GeneralNoteItem[];
+  reports: StudentReportItem[];
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -86,6 +90,12 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ reflection }),
       }
+    ),
+
+  acknowledgeReport: (reportId: number) =>
+    request<{ ok: boolean; student_read_at: string }>(
+      `/api/student/reports/${reportId}/acknowledge`,
+      { method: 'POST' }
     ),
 
   studentChangePin: (currentPin: string, newPin: string) =>
@@ -214,7 +224,13 @@ export const api = {
 
   updateStudent: (
     id: number,
-    payload: Partial<{ name: string; classId: number; studentCode: string; active: boolean }>
+    payload: Partial<{
+      name: string;
+      classId: number;
+      studentCode: string;
+      pronouns: string;
+      active: boolean;
+    }>
   ) =>
     request<{ ok: boolean }>(`/api/teacher/students/${id}`, {
       method: 'PATCH',
@@ -280,6 +296,113 @@ export const api = {
 
   deleteTemplate: (id: number) =>
     request<{ ok: boolean }>(`/api/teacher/templates/${id}`, { method: 'DELETE' }),
+
+  // Gemini AI & Reports
+  saveAiConfig: (payload: { apiKey?: string; clearKey?: boolean; model?: string }) =>
+    request<{ ok: boolean; ai: AiStatus }>('/api/teacher/ai/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testAiConnection: (payload?: { apiKey?: string; model?: string }) =>
+    request<{ ok: boolean; model: string; reply: string }>('/api/teacher/ai/test', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  generateStudentReport: (payload: {
+    studentId: number;
+    term: string;
+    pronouns: string;
+    tone: 'formal' | 'encouraging' | 'concise';
+    length: 'short' | 'standard' | 'detailed';
+    effortRating: string;
+    homeworkRating: string;
+    participationRating: string;
+    teacherNotes: string;
+  }) =>
+    request<{
+      ok: boolean;
+      draft: {
+        title: string;
+        summary: string;
+        strengths: string;
+        growth_areas: string;
+        recommendations: string;
+        model: string;
+      };
+    }>('/api/teacher/ai/generate-report', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  draftEntryFeedback: (payload: {
+    assessmentId: number;
+    studentId: number;
+    score: number | null;
+    absent: boolean;
+    masteryLevel: string;
+    teacherHint: string;
+  }) =>
+    request<{
+      ok: boolean;
+      draft: {
+        comment: string;
+        strengths: string;
+        next_steps: string;
+        model: string;
+      };
+    }>('/api/teacher/ai/draft-entry-feedback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createReport: (payload: {
+    studentId: number;
+    term: string;
+    title: string;
+    summary: string;
+    strengths: string;
+    growthAreas: string;
+    recommendations: string;
+    effortRating: string;
+    homeworkRating: string;
+    participationRating: string;
+    teacherInputs: string;
+    tone: string;
+    modelUsed: string;
+    published: boolean;
+  }) =>
+    request<{ ok: boolean; id: number }>('/api/teacher/reports', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateReport: (
+    id: number,
+    payload: Partial<{
+      term: string;
+      title: string;
+      summary: string;
+      strengths: string;
+      growthAreas: string;
+      recommendations: string;
+      effortRating: string;
+      homeworkRating: string;
+      participationRating: string;
+      teacherInputs: string;
+      tone: string;
+      modelUsed: string;
+      published: boolean;
+    }>
+  ) =>
+    request<{ ok: boolean }>(`/api/teacher/reports/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteReport: (id: number) =>
+    request<{ ok: boolean }>(`/api/teacher/reports/${id}`, { method: 'DELETE' }),
 
   // Settings
   updateSettings: (payload: Partial<PublicSettings>) =>

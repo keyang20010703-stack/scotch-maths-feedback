@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
+  GEMINI_API_KEY?: string;
 }
 
 export interface AuthSession {
@@ -17,4 +18,11 @@ export interface PublicSettings {
   showGradeBands: boolean;
   allowStudentReflection: boolean;
   showDemoHint: boolean;
+}
+
+export interface AiStatus {
+  configured: boolean;
+  source: 'settings' | 'secret' | 'none';
+  keyPreview: string | null;
+  model: string;
 }

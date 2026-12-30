@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api';
 import type {
+  AiStatus,
   CommentTemplate,
   MarkingEntryRow,
   MasteryLevel,
@@ -40,6 +41,8 @@ interface AssessmentMarkingViewProps {
   assessmentId: number;
   templates: CommentTemplate[];
   settings: PublicSettings;
+  ai: AiStatus;
+  onOpenSettings: () => void;
   onBack: () => void;
   onEditAssessment: (assessment: TeacherAssessmentRow) => void;
   onDeleted: () => void;
@@ -53,6 +56,8 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
   assessmentId,
   templates,
   settings,
+  ai,
+  onOpenSettings,
   onBack,
   onEditAssessment,
   onDeleted,
@@ -82,6 +87,8 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
   const [savingEntry, setSavingEntry] = useState(false);
   const [togglingPublish, setTogglingPublish] = useState(false);
   const [templateFilter, setTemplateFilter] = useState<'all' | 'comment' | 'strengths' | 'next_steps'>('all');
+  const [aiHint, setAiHint] = useState('');
+  const [draftingAi, setDraftingAi] = useState(false);
 
   const loadDetail = useCallback(
     async (preserveSelection = true) => {
@@ -137,7 +144,37 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
     setComment(selectedEntry.comment || '');
     setStrengths(selectedEntry.strengths || '');
     setNextSteps(selectedEntry.next_steps || '');
+    setAiHint('');
   }, [selectedEntry]);
+
+  const handleDraftWithGemini = async () => {
+    if (!assessment || !selectedEntry) return;
+    if (!ai.configured) {
+      notify('error', 'Add your Gemini API key in Settings first.');
+      onOpenSettings();
+      return;
+    }
+    const parsedScore = !absent && scoreStr.trim() !== '' ? Number(scoreStr.trim()) : null;
+    setDraftingAi(true);
+    try {
+      const res = await api.draftEntryFeedback({
+        assessmentId: assessment.id,
+        studentId: selectedEntry.student_id,
+        score: parsedScore !== null && Number.isFinite(parsedScore) ? parsedScore : null,
+        absent,
+        masteryLevel,
+        teacherHint: aiHint.trim(),
+      });
+      setComment(res.draft.comment);
+      setStrengths(res.draft.strengths);
+      setNextSteps(res.draft.next_steps);
+      notify('success', `Feedback drafted with ${res.draft.model}.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gemini drafting failed.');
+    } finally {
+      setDraftingAi(false);
+    }
+  };
 
   const stats = useMemo(() => {
     if (!assessment) {
@@ -827,6 +864,26 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
 
                 {/* Comment Textareas */}
                 <div className="space-y-3.5">
+                  {/* Optional 1-click Gemini Feedback Drafter */}
+                  <div className="flex flex-col gap-2 rounded-xl bg-slate-50/90 p-2.5 ring-1 ring-slate-200/70 sm:flex-row sm:items-center">
+                    <input
+                      type="text"
+                      value={aiHint}
+                      onChange={(e) => setAiHint(e.target.value)}
+                      placeholder="Optional quick cue for Gemini (e.g. neat algebra, check negative signs on Q8)..."
+                      className="flex-1 rounded-lg bg-white px-3 py-1.5 text-xs text-slate-900 ring-1 ring-slate-200/80 placeholder:text-slate-400 focus:ring-[#9B1C2E] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={draftingAi}
+                      onClick={handleDraftWithGemini}
+                      className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 text-rose-300" />
+                      {draftingAi ? 'Drafting...' : ai.configured ? 'Draft with Gemini' : 'Setup Gemini'}
+                    </button>
+                  </div>
+
                   <div>
                     <label className="mb-1.5 block text-xs font-semibold text-slate-700">
                       Teacher Feedback

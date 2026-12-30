@@ -6,12 +6,14 @@ import {
   MessageSquareQuote,
   RefreshCw,
   Settings,
+  Sparkles,
   Users,
 } from 'lucide-react';
 import { api } from '../api';
 import type { TeacherOverview } from '../types';
 import { AssessmentsTab } from '../components/teacher/AssessmentsTab';
 import { StudentsTab } from '../components/teacher/StudentsTab';
+import { ReportsTab } from '../components/teacher/ReportsTab';
 import { TemplatesTab } from '../components/teacher/TemplatesTab';
 import { SettingsTab } from '../components/teacher/SettingsTab';
 
@@ -20,7 +22,7 @@ interface TeacherDashboardProps {
   notify: (type: 'success' | 'error', text: string) => void;
 }
 
-type TeacherTab = 'assessments' | 'students' | 'templates' | 'settings';
+type TeacherTab = 'assessments' | 'students' | 'reports' | 'templates' | 'settings';
 
 export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, notify }) => {
   const [data, setData] = useState<TeacherOverview | null>(null);
@@ -52,7 +54,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
     );
   }
 
-  const { stats, classes, students, assessments, templates, settings } = data;
+  const { stats, classes, students, assessments, templates, settings, ai } = data;
   const readRate =
     stats.publishedEntries > 0
       ? Math.round((stats.readEntries / stats.publishedEntries) * 100)
@@ -66,6 +68,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
       badge: stats.draftAssessments > 0 ? stats.draftAssessments : null,
     },
     { id: 'students' as const, label: 'Students', Icon: Users, badge: null },
+    { id: 'reports' as const, label: 'AI Reports', Icon: Sparkles, badge: null },
     { id: 'templates' as const, label: 'Comments', Icon: MessageSquareQuote, badge: null },
     { id: 'settings' as const, label: 'Settings', Icon: Settings, badge: null },
   ];
@@ -75,6 +78,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
     if (id !== null) {
       setActiveTab('assessments');
     }
+  };
+
+  const handleOpenSettings = () => {
+    setOpenAssessmentId(null);
+    setActiveTab('settings');
   };
 
   return (
@@ -110,7 +118,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon
+                  className={`h-3.5 w-3.5 ${
+                    id === 'reports' ? 'text-[#9B1C2E]' : ''
+                  }`}
+                />
                 {label}
                 {badge !== null && (
                   <span
@@ -127,7 +139,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
           {/* Right Controls */}
           <div className="flex items-center gap-2">
             {((activeTab === 'assessments' && openAssessmentId === null) ||
-              activeTab === 'students') && (
+              activeTab === 'students' ||
+              activeTab === 'reports') && (
               <select
                 value={selectedClassId}
                 onChange={(e) =>
@@ -221,6 +234,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
             assessments={assessments}
             templates={templates}
             settings={settings}
+            ai={ai}
+            onOpenSettings={handleOpenSettings}
             selectedClassId={selectedClassId}
             openAssessmentId={openAssessmentId}
             onOpenAssessment={handleOpenAssessment}
@@ -241,12 +256,24 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
           />
         )}
 
+        {activeTab === 'reports' && (
+          <ReportsTab
+            students={students}
+            settings={settings}
+            ai={ai}
+            selectedClassId={selectedClassId}
+            onOpenSettings={handleOpenSettings}
+            onRefresh={loadOverview}
+            notify={notify}
+          />
+        )}
+
         {activeTab === 'templates' && (
           <TemplatesTab templates={templates} onRefresh={loadOverview} notify={notify} />
         )}
 
         {activeTab === 'settings' && (
-          <SettingsTab settings={settings} onRefresh={loadOverview} notify={notify} />
+          <SettingsTab settings={settings} ai={ai} onRefresh={loadOverview} notify={notify} />
         )}
       </main>
     </div>
