@@ -316,24 +316,26 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
           </button>
           <button
             type="button"
+            disabled={classes.length === 0}
             onClick={() => {
               setBulkClassId(selectedClassId !== 'all' ? selectedClassId : classes[0]?.id ?? 0);
               setCreatedCreds([]);
               setBulkOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3 py-2 text-xs font-semibold text-slate-700 ring-1 ring-slate-200/90 transition hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3 py-2 text-xs font-semibold text-slate-700 ring-1 ring-slate-200/90 transition hover:bg-slate-50 disabled:opacity-50"
           >
             <Upload className="h-3.5 w-3.5" />
             Bulk Import
           </button>
           <button
             type="button"
+            disabled={classes.length === 0}
             onClick={() => {
               setNewClassId(selectedClassId !== 'all' ? selectedClassId : classes[0]?.id ?? 0);
               setCreatedCreds([]);
               setAddStudentOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#9B1C2E] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#821626]"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#9B1C2E] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#821626] disabled:opacity-50"
           >
             <UserPlus className="h-3.5 w-3.5" />
             Add Student
@@ -341,8 +343,26 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
         </div>
       </div>
 
-      {/* Students Table */}
-      <div className="overflow-hidden rounded-2xl bg-white ring-1 ring-slate-900/[0.06]">
+      {/* Empty-state helper when teacher has not created any classes yet */}
+      {classes.length === 0 ? (
+        <div className="rounded-2xl bg-white px-6 py-14 text-center ring-1 ring-slate-900/[0.06]">
+          <FolderPlus className="mx-auto h-8 w-8 text-slate-300" />
+          <p className="mt-3 text-sm font-semibold text-slate-700">No classes added yet</p>
+          <p className="mt-1 text-xs text-slate-400">
+            Create your first class (e.g. Year 7 Maths 7M1), then add students individually or via Bulk Import.
+          </p>
+          <button
+            type="button"
+            onClick={() => setClassesOpen(true)}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#821626]"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            Create First Class
+          </button>
+        </div>
+      ) : (
+        /* Students Table */
+        <div className="overflow-hidden rounded-2xl bg-white ring-1 ring-slate-900/[0.06]">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead className="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -439,6 +459,7 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
           </table>
         </div>
       </div>
+      )}
 
       {/* Individual Student Profile Modal */}
       <Modal
@@ -880,23 +901,29 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
           </form>
 
           <div className="divide-y divide-slate-100 rounded-xl border border-slate-200/80">
-            {classes.map((c) => (
-              <div key={c.id} className="flex items-center justify-between px-4 py-3 text-xs">
-                <div>
-                  <p className="font-semibold text-slate-900">{c.name}</p>
-                  <p className="text-slate-400">
-                    {c.term} · {c.student_count ?? 0} students · {c.assessment_count ?? 0} assessments
-                  </p>
+            {classes.length === 0 ? (
+              <p className="px-4 py-6 text-center text-xs text-slate-400">
+                No classes created yet. Add your first class above.
+              </p>
+            ) : (
+              classes.map((c) => (
+                <div key={c.id} className="flex items-center justify-between px-4 py-3 text-xs">
+                  <div>
+                    <p className="font-semibold text-slate-900">{c.name}</p>
+                    <p className="text-slate-400">
+                      {c.term} · {c.student_count ?? 0} students · {c.assessment_count ?? 0} assessments
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleArchiveClass(c)}
+                    className="rounded-lg px-2.5 py-1 font-medium text-slate-500 hover:bg-rose-50 hover:text-rose-600"
+                  >
+                    Archive
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleArchiveClass(c)}
-                  className="rounded-lg px-2.5 py-1 font-medium text-slate-500 hover:bg-rose-50 hover:text-rose-600"
-                >
-                  Archive
-                </button>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       </Modal>

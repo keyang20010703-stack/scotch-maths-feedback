@@ -85,6 +85,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
     setActiveTab('settings');
   };
 
+  const handleOpenStudents = () => {
+    setOpenAssessmentId(null);
+    setActiveTab('students');
+  };
+
   return (
     <div className="min-h-screen bg-[#F6F7F9] pb-16">
       {/* Slim Top Bar */}
@@ -236,6 +241,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
             settings={settings}
             ai={ai}
             onOpenSettings={handleOpenSettings}
+            onOpenStudents={handleOpenStudents}
             selectedClassId={selectedClassId}
             openAssessmentId={openAssessmentId}
             onOpenAssessment={handleOpenAssessment}
@@ -263,6 +269,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
             ai={ai}
             selectedClassId={selectedClassId}
             onOpenSettings={handleOpenSettings}
+            onOpenStudents={handleOpenStudents}
             onRefresh={loadOverview}
             notify={notify}
           />

@@ -379,8 +379,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, ai, onRefres
               {
                 checked: showDemoHint,
                 onChange: setShowDemoHint,
-                title: 'Show demo quick-login links on sign-in page',
-                desc: 'Turn this off before sharing the portal link with your real classes.',
+                title: 'Show quick teacher sign-in link on sign-in page',
+                desc: 'Keep this off in production so the sign-in screen stays clean.',
               },
             ].map((item) => (
               <label

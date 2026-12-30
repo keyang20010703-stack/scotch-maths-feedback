@@ -27,6 +27,7 @@ interface AssessmentsTabProps {
   settings: PublicSettings;
   ai: AiStatus;
   onOpenSettings: () => void;
+  onOpenStudents: () => void;
   selectedClassId: number | 'all';
   openAssessmentId: number | null;
   onOpenAssessment: (id: number | null) => void;
@@ -50,6 +51,7 @@ export const AssessmentsTab: React.FC<AssessmentsTabProps> = ({
   settings,
   ai,
   onOpenSettings,
+  onOpenStudents,
   selectedClassId,
   openAssessmentId,
   onOpenAssessment,
@@ -245,10 +247,28 @@ export const AssessmentsTab: React.FC<AssessmentsTabProps> = ({
           </div>
 
           {/* Assessment Cards */}
-          {filteredAssessments.length === 0 ? (
+          {classes.length === 0 ? (
             <div className="rounded-2xl bg-white px-6 py-14 text-center ring-1 ring-slate-900/[0.06]">
               <ClipboardList className="mx-auto h-8 w-8 text-slate-300" />
-              <p className="mt-3 text-sm font-semibold text-slate-700">No assessments found</p>
+              <p className="mt-3 text-sm font-semibold text-slate-700">
+                Start by creating your first class
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                Add your classes and students first, then create assessments to record scores and private feedback.
+              </p>
+              <button
+                type="button"
+                onClick={onOpenStudents}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#821626]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Set Up Classes &amp; Students
+              </button>
+            </div>
+          ) : filteredAssessments.length === 0 ? (
+            <div className="rounded-2xl bg-white px-6 py-14 text-center ring-1 ring-slate-900/[0.06]">
+              <ClipboardList className="mx-auto h-8 w-8 text-slate-300" />
+              <p className="mt-3 text-sm font-semibold text-slate-700">No assessments yet</p>
               <p className="mt-1 text-xs text-slate-400">
                 Create an exam, quiz, or topic test to record scores and share private student feedback.
               </p>

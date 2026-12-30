@@ -40,6 +40,7 @@ interface ReportsTabProps {
   ai: AiStatus;
   selectedClassId: number | 'all';
   onOpenSettings: () => void;
+  onOpenStudents: () => void;
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error', text: string) => void;
 }
@@ -73,6 +74,7 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
   ai,
   selectedClassId,
   onOpenSettings,
+  onOpenStudents,
   onRefresh,
   notify,
 }) => {
@@ -465,7 +467,23 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
 
         {/* Right Column: AI Report Studio */}
         <div className="space-y-4 lg:col-span-8">
-          {loadingProfile || !profile ? (
+          {filteredStudents.length === 0 ? (
+            <div className="flex min-h-[320px] flex-col items-center justify-center rounded-2xl bg-white px-6 py-12 text-center ring-1 ring-slate-900/[0.06]">
+              <FileText className="h-8 w-8 text-slate-300" />
+              <p className="mt-3 text-sm font-semibold text-slate-700">No students to report on yet</p>
+              <p className="mt-1 max-w-sm text-xs text-slate-400">
+                Create a class and add students in the Students tab first, then return here to generate Gemini reports.
+              </p>
+              <button
+                type="button"
+                onClick={onOpenStudents}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#821626]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Go to Students
+              </button>
+            </div>
+          ) : loadingProfile || !profile ? (
             <div className="flex min-h-[360px] items-center justify-center rounded-2xl bg-white ring-1 ring-slate-900/[0.06]">
               <RefreshCw className="h-5 w-5 animate-spin text-slate-400" />
             </div>

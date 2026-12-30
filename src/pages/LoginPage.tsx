@@ -99,20 +99,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({ bootstrap, onSuccess, noti
     }
   };
 
-  const quickDemo = async (who: 'student' | 'teacher') => {
+  const quickDemoTeacher = async () => {
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      if (who === 'student') {
-        const auth = await api.studentLogin({ studentCode: 'SC701', pin: '1234' });
-        notify('success', `Signed in as ${auth.student?.name ?? 'Liam Harrison'}`);
-        onSuccess(auth);
-      } else {
-        const auth = await api.teacherLogin('scotch2026');
-        onSuccess(auth);
-      }
+      const auth = await api.teacherLogin('scotch2026');
+      onSuccess(auth);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Demo sign-in failed.');
+      setErrorMsg(err instanceof Error ? err.message : 'Quick sign-in failed.');
     } finally {
       setSubmitting(false);
     }
@@ -348,26 +342,16 @@ export const LoginPage: React.FC<LoginPageProps> = ({ bootstrap, onSuccess, noti
           )}
         </div>
 
-        {/* Subtle Demo Quick Links */}
+        {/* Subtle Quick Teacher Sign-In Hint (optional via Settings) */}
         {settings.showDemoHint && (
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5 text-xs text-slate-400">
-            <span>Demo:</span>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs text-slate-400">
             <button
               type="button"
               disabled={submitting}
-              onClick={() => quickDemo('student')}
-              className="font-medium text-slate-600 underline-offset-2 hover:text-[#9B1C2E] hover:underline"
-            >
-              Student (SC701 · 1234)
-            </button>
-            <span>·</span>
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => quickDemo('teacher')}
+              onClick={quickDemoTeacher}
               className="font-medium text-slate-600 underline-offset-2 hover:text-slate-900 hover:underline"
             >
-              Teacher (scotch2026)
+              Quick Teacher Sign-In (default passcode)
             </button>
           </div>
         )}
