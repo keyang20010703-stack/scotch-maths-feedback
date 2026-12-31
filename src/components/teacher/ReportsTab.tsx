@@ -251,8 +251,9 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
         teacherNotes,
         reportTemplate,
       });
-      const restore=(text:string)=>text.replaceAll('[Student]',()=>profile.student.name);
-      setTitle(restore(res.draft.title) || `${term} Mathematics Progress Report`);
+      const firstName = profile.student.name.trim().split(/\s+/)[0] || profile.student.name;
+      const restore=(text:string)=>text.replaceAll('[Student]',()=>firstName);
+      setTitle(res.draft.title.replaceAll('[Student]', () => profile.student.name) || `${term} Mathematics Progress Report`);
       setSummary(restore(res.draft.summary));
       setStrengths(restore(res.draft.strengths));
       setGrowthAreas(restore(res.draft.growth_areas));
@@ -626,9 +627,9 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                     }
                     className="w-full rounded-xl bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 ring-1 ring-slate-200 focus:bg-white focus:ring-[#9B1C2E] focus:outline-none"
                   >
-                    <option value="short">Short (~100 words)</option>
-                    <option value="standard">Standard (~160 words)</option>
-                    <option value="detailed">Detailed (~220 words)</option>
+                    <option value="short">Concise SIS (~400 chars)</option>
+                    <option value="standard">Scotch SIS Subject Comment (≤ 600 chars)</option>
+                    <option value="detailed">Extended / Tutor Reference (~750 chars)</option>
                   </select>
                 </div>
               </div>
@@ -704,7 +705,7 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                   onClick={() => setShowFormatBox((v) => !v)}
                   className="flex w-full items-center justify-between px-3.5 py-2 text-xs font-semibold text-slate-700"
                 >
-                  <span>Custom School Report Format / Guidelines</span>
+                  <span>Scotch College Reporting Style Guide &amp; Custom Guidelines</span>
                   {showFormatBox ? (
                     <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
                   ) : (
@@ -720,7 +721,14 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                       placeholder="Paste your exact Scotch College report format, word limits, or sample report style..."
                       className="w-full rounded-lg bg-white p-2.5 text-xs leading-relaxed text-slate-800 ring-1 ring-slate-200 focus:ring-[#9B1C2E] focus:outline-none"
                     />
-                    <div className="flex justify-end">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setReportTemplate(settings.reportTemplate)}
+                        className="text-[11px] font-semibold text-slate-500 hover:text-slate-800"
+                      >
+                        Reset to Scotch Style Guide
+                      </button>
                       <button
                         type="button"
                         disabled={savingTemplate}
@@ -830,12 +838,20 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
               </div>
 
               <div>
-                <div className="mb-1 flex items-center justify-between">
+                <div className="mb-1 flex items-center justify-between gap-2">
                   <label className="text-xs font-semibold text-slate-600">
-                    Report Narrative
+                    Subject Report Comment (Single Paragraph · SIS Limit 600 chars)
                   </label>
-                  <span className="font-mono-num text-[11px] text-slate-400">
-                    {countWords(summary)} words
+                  <span
+                    className={`font-mono-num text-[11px] font-semibold ${
+                      summary.length > 600
+                        ? 'text-rose-600'
+                        : summary.length >= 540
+                        ? 'text-amber-700'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {summary.length} / 600 chars · {countWords(summary)} words
                   </span>
                 </div>
                 <textarea

@@ -1,5 +1,5 @@
 import { hashSecret } from './auth';
-import { DEFAULT_REPORT_TEMPLATE } from './ai';
+import { DEFAULT_REPORT_TEMPLATE, LEGACY_DEFAULT_REPORT_TEMPLATE } from './ai';
 import type { PublicSettings } from './types';
 
 export async function getSetting(db: D1Database, key: string, fallback = ''): Promise<string> {
@@ -29,12 +29,17 @@ export async function getPublicSettings(db: D1Database): Promise<PublicSettings>
     .all<{ key: string; value: string }>();
 
   const map = new Map(results.map((r) => [r.key, r.value]));
+  const rawTemplate = map.get('report_template') ?? '';
+  const reportTemplate =
+    !rawTemplate.trim() || rawTemplate.trim() === LEGACY_DEFAULT_REPORT_TEMPLATE.trim()
+      ? DEFAULT_REPORT_TEMPLATE
+      : rawTemplate;
   return {
     portalName: map.get('portal_name') || 'Scotch Maths Feedback',
     teacherName: map.get('teacher_name') || 'Scotch College Mathematics',
     currentTerm: map.get('current_term') || 'Term 1, 2026',
     showGradeBands: (map.get('show_grade_bands') ?? 'true') === 'true',
-    reportTemplate: map.get('report_template') ?? DEFAULT_REPORT_TEMPLATE,
+    reportTemplate,
   };
 }
 

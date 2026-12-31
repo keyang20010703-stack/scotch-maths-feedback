@@ -15,11 +15,34 @@ export const DEFAULT_GEMINI_MODEL: GeminiModelId = 'gemini-helium';
 export const CLOUDFLARE_PRIMARY_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 export const CLOUDFLARE_FALLBACK_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 
-export const DEFAULT_REPORT_TEMPLATE = `Structure the report cleanly in Australian English (third person for formal reports):
+export const LEGACY_DEFAULT_REPORT_TEMPLATE = `Structure the report cleanly in Australian English (third person for formal reports):
 1. Opening statement summarizing overall progress and achievement across summative assessments.
 2. Specific mathematical strengths referencing concrete topics/skills demonstrated well.
 3. Constructive focus areas (Zone of Proximal Development) and practical next steps for upcoming topics.
 4. Brief note on classroom effort, homework consistency, and participation.`;
+
+export const DEFAULT_REPORT_TEMPLATE = `SCOTCH COLLEGE SEMESTER REPORTING STYLE GUIDE:
+1. Format & SIS Limit:
+   - Formal document addressed to parents, written in spell-checked Australian English.
+   - Subject report comment MUST be ONE single continuous paragraph with NO paragraph breaks.
+   - Leave strictly ONE space after all full stops and commas.
+   - Keep the subject comment strictly within the 600-character SIS limit (aim for ~480–580 characters when Standard/SIS length is selected).
+   - Refer to the boy by his preferred first name only (no nicknames).
+2. Body — Diagnostic & Prescriptive:
+   - Comment on the quality of the boy's work (presentation, preparation, relevance, depth of treatment) and individual application rather than repeating rubric or syllabus wording.
+   - Where evidenced by teacher input, address learning strategies, learning behaviours, and habits of thinking: Initiative, Self-discipline, Receptiveness to Suggestions, Use of Drafting, Ability to Think Flexibly, Transference of Knowledge, Striving for Accuracy, Active Listening, Oral Communication, Teamwork, Managing Equipment, and Punctuality and Time Management.
+   - Provide specific, practical recommendations for how the boy can improve.
+3. Tone, Precision & Protocols:
+   - Write in complete, formal sentences with appropriate punctuation. NEVER use casual exclamations such as "Well done, Gary!" or "Great work, Wayne!".
+   - Be definite: avoid hedging words such as "appears" or "seems"; use "indicates" instead.
+   - Where a boy has not made sufficient effort, state this clearly in terms of observable behaviours/actions — NEVER comment on his character (e.g., never write "He is lazy").
+   - Frame areas for growth constructively and positively (e.g., replace "does not listen in class" with "[Student]'s level of achievement would improve with greater attentiveness in the classroom.").
+   - NEVER imply that academic performance suffered as a direct consequence of involvement in school activities (sport, drama, music, etc.).
+4. Use of Capitals:
+   - Capitalise: Year 7 / Year 8 / Year 9, Middle School, Semester Two, Term 3 / Term Three (lowercase: the second semester, the third trimester), Mathematics, English, specific named assessments/sections (e.g., Common Test, Section A of the recent Examination), and specific Mathematics topic sections (e.g., Probability, Equations, Linear Relations).
+   - Keep generic references lowercase (e.g., his examination grade, his examination result, general sport names unless naming a specific team).
+5. Grades Protocol (if absence or non-submission is noted):
+   - Do not assign or speculate on NA or UG grades in the comment; NA applies only to legitimate absence across an entire unit/assessment form after Head of House / Director of Year 7 and 8 consultation, and UG is theoretically not used in Years 7–8 (requires Director of Academic Care consultation and prior parent awareness).`;
 
 function maskApiKey(key: string): string {
   const trimmed = key.trim();
@@ -286,46 +309,70 @@ export interface GeneratedReportResult {
   model: string;
 }
 
+export function sanitizeSubjectComment(raw: string): string {
+  return String(raw || '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;:])/g, '$1')
+    .replace(/([.,;:])([^\s"')\d])/g, '$1 $2')
+    .trim();
+}
+
 export function buildReportPrompts(ctx: StudentReportContext): {
   systemInstruction: string;
   userPrompt: string;
   webPrompt: string;
 } {
-  const wordGuide =
+  const lengthGuide =
     ctx.length === 'short'
-      ? '90–120 words'
+      ? 'Concise single-paragraph SIS subject comment: strictly 350–460 characters (never exceed 500 characters).'
       : ctx.length === 'detailed'
-      ? '200–250 words'
-      : '140–180 words';
+      ? 'Extended single-paragraph comment (for detailed/tutor reference): 650–900 characters (~110–150 words).'
+      : 'Standard Scotch College SIS subject comment: ONE single continuous paragraph, strictly 460–585 characters (MUST NOT exceed the 600-character SIS limit, including spaces and punctuation).';
 
   const toneGuide =
     ctx.tone === 'encouraging'
-      ? 'Warm, supportive, and motivating while staying honest and evidence-based.'
+      ? 'Warm, constructive, and encouraging while remaining formal, parent-addressed, and compliant with Scotch College reporting protocols (no casual exclamations like "Well done!").'
       : ctx.tone === 'concise'
-      ? 'Crisp, direct, and matter-of-fact with zero fluff.'
-      : 'Formal Australian secondary school report style (third person, balanced, professional, ready for a Scotch College term/semester report).';
+      ? 'Crisp, definite, and matter-of-fact formal school reporting prose with zero filler.'
+      : 'Formal Scotch College secondary school report addressed to parents (diagnostic, prescriptive, definite, balanced, and evidence-based).';
 
   const pronounInstruction =
     ctx.pronouns === 'he/him'
-      ? 'Use he/him/his pronouns when referring to the student.'
+      ? 'Use he/him/his pronouns alongside the boy\'s preferred first name.'
       : ctx.pronouns === 'she/her'
-      ? 'Use she/her/hers pronouns when referring to the student.'
+      ? 'Use she/her/hers pronouns alongside the student\'s preferred first name.'
       : ctx.pronouns === 'they/them'
-      ? 'Use they/them/their pronouns when referring to the student.'
-      : 'Refer to the student using their first name rather than assuming gendered pronouns.';
+      ? 'Use they/them/their pronouns alongside the student\'s preferred first name.'
+      : 'Use the student\'s preferred first name (represented by [Student] in masked input) without assuming pronouns; if gendered pronouns are not specified, keep phrasing natural using [Student].';
 
-  const formatGuide = ctx.reportTemplate.trim() || DEFAULT_REPORT_TEMPLATE;
+  const customTrimmed = ctx.reportTemplate.trim();
+  const formatGuide =
+    !customTrimmed || customTrimmed === LEGACY_DEFAULT_REPORT_TEMPLATE.trim()
+      ? DEFAULT_REPORT_TEMPLATE
+      : customTrimmed;
 
   const systemInstruction = [
-    `You are an experienced secondary Mathematics teacher at ${ctx.schoolName} writing an authentic student progress report.`,
-    'Always write in natural Australian English spelling (e.g., practise [verb], behaviour, organisation, factorise, recognise, analyse, maths).',
+    `You are an experienced secondary Mathematics teacher at ${ctx.schoolName} writing an official formal subject report addressed to parents.`,
+    'Always write in spell-checked Australian English (e.g., practise [verb], behaviour, organisation, factorise, recognise, analyse, programme).',
     pronounInstruction,
     `Tone: ${toneGuide}`,
-    `Summary length target: ${wordGuide}.`,
-    'Ground every observation strictly in the provided data. Never invent exams, topics, or scores not present in the input.',
-    'Do NOT mention raw statistical terms like "Z-score" or "Bottom 15%" verbatim in the student/parent-facing prose; translate standing gracefully into professional teacher phrasing (e.g. "achieved at a very high standard", "tracking steadily", "would benefit from targeted consolidation").',
-    'Avoid generic AI clichés (never use "delve", "testament", "tapestry", "commendable journey", or "holistic").',
-    'Follow these Report Format & Style Guidelines:',
+    `Length & Character Limit: ${lengthGuide}`,
+    'Mandatory Scotch College Style Protocols:',
+    '- Output the Report Narrative ("summary") as ONE single continuous paragraph with NO line breaks or paragraph breaks.',
+    '- Leave strictly ONE space after every full stop and comma.',
+    '- Write in complete, formal sentences. NEVER use casual exclamations such as "Well done, [Student]!" or "Great work, [Student]!".',
+    '- Be definite: NEVER use hedging words like "appears" or "seems"; use "indicates" or definite verbs instead.',
+    '- Replace negative comments with positive, constructive suggestions (e.g., instead of "[Student] does not listen in class", write "[Student]\'s level of achievement would improve with greater attentiveness in the classroom.").',
+    '- Comment on observable behaviours/actions and effort when needed, NEVER on character (e.g., never "lazy").',
+    '- NEVER imply performance suffered due to involvement in sport, drama, music, or other school activities.',
+    '- Follow Scotch capitalisation rules: capitalise Year 7/8/9, Middle School, Semester Two, Term 3/Term Three, Mathematics, specific named tests/sections (e.g., Common Test, Section A of the recent Examination), and specific Mathematics topic sections (e.g., Probability, Equations, Linear Relations); keep generic terms (his examination grade, his examination result, the second semester) lowercase.',
+    '- Do NOT repeat information already shown on rubrics or syllabus sheets; focus on the individual boy\'s application, quality of work, learning strategies/habits of thinking, and specific recommendations.',
+    '- Ground every observation strictly in the provided data. Never invent exams, topics, or scores not present in the input.',
+    '- Do NOT mention raw statistical labels like "Z-score", "Top 15%", or "Bottom 15%" verbatim in parent-facing prose; translate standing naturally into professional academic phrasing.',
+    '- Avoid generic AI clichés (never use "delve", "testament", "tapestry", "commendable journey", or "holistic").',
+    '',
+    'Report Format & School Style Guide:',
     formatGuide,
   ].join('\n');
 
@@ -418,25 +465,27 @@ export function buildReportPrompts(ctx: StudentReportContext): {
     dataBlock,
     '',
     'Return ONLY a valid JSON object (no markdown fences) with these exact string keys:',
-    '- "title": clean report heading (e.g. "Term 1, 2026 Mathematics Progress Report")',
-    '- "summary": cohesive polished school report narrative following the format guidelines and length target',
-    '- "strengths": 2–3 concise bullet lines (separated by newlines, each starting with "• ")',
-    '- "growth_areas": 1–2 concise bullet lines (each starting with "• ") focusing on ZPD / consolidation areas',
-    '- "recommendations": 1–2 actionable next-step bullets (each starting with "• ") for next term',
+    '- "title": clean report heading (e.g. "Semester One, 2026 Mathematics Progress Report")',
+    '- "summary": ONE single continuous paragraph (NO line breaks!) strictly obeying the Scotch College Style Guide, capitalisation rules, one space after punctuation, and character limit target',
+    '- "strengths": 2–3 concise teacher-reference bullet lines (separated by newlines, each starting with "• ")',
+    '- "growth_areas": 1–2 concise teacher-reference bullet lines (each starting with "• ") focusing on ZPD / consolidation areas',
+    '- "recommendations": 1–2 specific, prescriptive next-step bullets (each starting with "• ")',
   ].join('\n');
 
   const webPrompt = [
     systemInstruction,
     '',
-    '--- STUDENT DATA ---',
+    '--- STUDENT DATA (MASKED FOR PRIVACY — KEEP [Student] FOR PREFERRED FIRST NAME) ---',
     dataBlock,
     '',
     '--- OUTPUT FORMAT ---',
     'Please write:',
-    '1) Report Narrative (ready to paste into the school reporting system)',
-    '2) Key Strengths (2–3 concise bullets)',
-    '3) Areas for Growth (1–2 concise bullets)',
-    '4) Recommendations for Next Term (1–2 concise bullets)',
+    '1) SIS Subject Report Comment — ONE single continuous paragraph (NO paragraph breaks, strictly ≤ 600 characters when Standard/SIS length is requested, one space after full stops and commas, definite Australian English, ready to paste into SIS once [Student] is replaced with the boy\'s preferred first name)',
+    '2) Key Strengths (2–3 concise teacher-reference bullets)',
+    '3) Areas for Growth / ZPD (1–2 concise bullets)',
+    '4) Specific Recommendations (1–2 actionable bullets)',
+    '',
+    'Before finishing, double-check: no "appears"/"seems", no "Well done!"/"Great work!", no character judgements, no negative phrasing where a positive suggestion fits, correct Scotch capitals, single paragraph, and character count.',
   ].join('\n');
 
   return { systemInstruction, userPrompt, webPrompt };
@@ -474,7 +523,7 @@ export async function generateStudentReport(
 
       return {
         title: (parsed.title || `${ctx.term} Mathematics Progress Report`).trim(),
-        summary: (parsed.summary || '').trim(),
+        summary: sanitizeSubjectComment(parsed.summary || ''),
         strengths: (parsed.strengths || '').trim(),
         growth_areas: (parsed.growth_areas || '').trim(),
         recommendations: (parsed.recommendations || '').trim(),
@@ -525,7 +574,7 @@ export async function generateStudentReport(
 
     return {
       title: (parsed.title || `${ctx.term} Mathematics Progress Report`).trim(),
-      summary: (parsed.summary || '').trim(),
+      summary: sanitizeSubjectComment(parsed.summary || ''),
       strengths: (parsed.strengths || '').trim(),
       growth_areas: (parsed.growth_areas || '').trim(),
       recommendations: (parsed.recommendations || '').trim(),
