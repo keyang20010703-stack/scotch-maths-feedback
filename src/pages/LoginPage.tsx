@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ArrowRight, BookOpenCheck, Eye, EyeOff, Lock } from 'lucide-react';
 import { api } from '../api';
 import type { AuthState } from '../types';
+import { ThemeToggle } from '../components/ThemeToggle';
 
 interface LoginPageProps {
   auth: AuthState;
@@ -34,7 +35,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ auth, onSuccess }) => {
   };
 
   return (
-    <div className="subtle-dots flex min-h-screen flex-col items-center justify-center bg-[#F6F7F9] px-4 py-10">
+    <div className="subtle-dots relative flex min-h-screen flex-col items-center justify-center bg-[#F6F7F9] px-4 py-10">
+      <div className="fixed top-4 right-4 z-20">
+        <ThemeToggle className="bg-white shadow-xs ring-1 ring-slate-900/[0.06]" />
+      </div>
       <div className="w-full max-w-[400px] animate-fade-up">
         <div className="mb-6 flex flex-col items-center text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#9B1C2E] text-white shadow-[0_8px_20px_-6px_rgba(155,28,46,0.45)]">

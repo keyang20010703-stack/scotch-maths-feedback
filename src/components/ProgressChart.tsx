@@ -56,7 +56,7 @@ export const ProgressChart: React.FC<{ points: ProgressPoint[] }> = ({ points })
                 y1={y}
                 x2={width - padR}
                 y2={y}
-                stroke="#E2E8F0"
+                className="stroke-slate-200 dark:stroke-slate-700"
                 strokeDasharray={pct === 50 ? '3 3' : undefined}
                 strokeWidth="1"
               />
@@ -78,7 +78,7 @@ export const ProgressChart: React.FC<{ points: ProgressPoint[] }> = ({ points })
         <path
           d={linePath}
           fill="none"
-          stroke="#9B1C2E"
+          className="stroke-[#9B1C2E] dark:stroke-[#FB7185]"
           strokeWidth="2.25"
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -87,7 +87,13 @@ export const ProgressChart: React.FC<{ points: ProgressPoint[] }> = ({ points })
         {/* Points & Labels */}
         {coords.map((c, idx) => (
           <g key={`${c.label}-${idx}`}>
-            <circle cx={c.x} cy={c.y} r="4.5" fill="#FFFFFF" stroke="#9B1C2E" strokeWidth="2.25" />
+            <circle
+              cx={c.x}
+              cy={c.y}
+              r="4.5"
+              className="fill-white stroke-[#9B1C2E] dark:fill-[#131D31] dark:stroke-[#FB7185]"
+              strokeWidth="2.25"
+            />
             <text
               x={c.x}
               y={Math.max(12, c.y - 9)}
