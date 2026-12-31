@@ -274,7 +274,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
         )}
 
         {activeTab === 'classes' && (
-          <ClassesTab
+          <ClassesTab assessments={assessments}
             classes={classes}
             settings={settings}
             openClassId={openClassId}

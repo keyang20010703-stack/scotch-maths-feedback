@@ -21,6 +21,7 @@ import { formatPercent, formatScore, formatShortDate, getGradeBand, getScoreColo
 import { formatZScore, getLastNameSortKey } from '../../utils/stats';
 
 interface ClassesTabProps {
+  assessments: import('../../types').TeacherAssessmentRow[];
   classes: ClassRecord[];
   settings: PublicSettings;
   openClassId: number | null;
@@ -33,7 +34,7 @@ interface ClassesTabProps {
 }
 
 export const ClassesTab: React.FC<ClassesTabProps> = ({
-  classes,
+  classes, assessments,
   settings,
   openClassId,
   onOpenClass,
@@ -527,12 +528,24 @@ export const ClassesTab: React.FC<ClassesTabProps> = ({
     );
   }
 
+  const ordered=[...assessments].sort((a,b)=>b.assessment_date.localeCompare(a.assessment_date)||b.id-a.id);
+  const pending=ordered.filter(a=>a.graded_count<a.total_students);
+  const remaining=pending.reduce((n,a)=>n+a.total_students-a.graded_count,0);
   // All Classes Grid View
   return (
     <div className="animate-fade-up space-y-4">
+      <section className="mark-hub">
+       <div><small>TEACHER WORKSPACE · {settings.currentTerm}</small><h1>Marking overview</h1>
+       <p>{remaining ? remaining+' outstanding '+(remaining===1?'entry':'entries')+' across '+pending.length+' '+(pending.length===1?'assessment':'assessments')+'.':'All current marks are up to date.'}</p>
+       {pending.length>0&&<button onClick={()=>onOpenAssessment(pending[0].id)}>Continue marking →</button>}</div>
+       <div className="queue"><small>{pending.length?'NEEDS ATTENTION':'RECENT ASSESSMENTS'}</small>
+        {(pending.length?pending:ordered).slice(0,3).map(a=><button key={a.id} onClick={()=>onOpenAssessment(a.id)}><span>{a.class_name} · {a.title}</span><strong>{a.graded_count} / {a.total_students}</strong></button>)}
+        {!ordered.length&&<p>Create an assessment to start marking.</p>}
+       </div>
+      </section>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="font-display text-lg font-bold text-slate-900">Your Classes</h2>
+          <h2 className="font-display text-lg font-bold text-slate-900">Your classes</h2>
           <p className="text-xs text-slate-500">
             Select a class to view rankings, summative/formative breakdown, and all assessments.
           </p>
@@ -590,7 +603,7 @@ export const ClassesTab: React.FC<ClassesTabProps> = ({
                 <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-500">
                   <span className="inline-flex items-center gap-1">
                     <Users className="h-3.5 w-3.5 text-slate-400" />
-                    <strong className="font-mono-num text-slate-700">{cls.student_count}</strong> students
+                    <strong className="font-mono-num text-slate-700">{cls.student_count}</strong> {cls.student_count===1?'student':'students'}
                   </span>
                   <span className="inline-flex items-center gap-1">
                     <ClipboardList className="h-3.5 w-3.5 text-slate-400" />
@@ -600,6 +613,8 @@ export const ClassesTab: React.FC<ClassesTabProps> = ({
                 </div>
               </div>
 
+              <div className="test-bars">{ordered.filter(a=>a.class_id===cls.id && a.mean_pct!==null).slice(0,4).reverse().map(a=>
+                <div key={a.id} title={a.title+' · '+formatShortDate(a.assessment_date)}><span>{a.title}</span><meter aria-label={a.title} min={0} max={100} value={a.mean_pct??0}/><b>{formatPercent(a.mean_pct)}</b></div>)}</div>
               <div className="mt-4 grid grid-cols-2 gap-2 border-t border-slate-100 pt-3.5">
                 <div>
                   <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">

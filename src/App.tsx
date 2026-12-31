@@ -40,6 +40,11 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
+      const keys=Object.keys(sessionStorage).filter(k=>k.startsWith('scotch.feedback.marks.v1.'));
+      if(keys.length&&!window.confirm('Sign out and discard unsaved mark drafts in this tab?'))return;
+      keys.forEach(k=>sessionStorage.removeItem(k));
+    } catch {}
+    try {
       await api.logout();
     } catch {
       // ignore

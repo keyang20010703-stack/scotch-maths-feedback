@@ -1785,6 +1785,25 @@ app.post('/api/teacher/ai/test', async (c) => {
   }
 });
 
+function maskReport(context: Parameters<typeof buildReportPrompts>[0]) {
+  const names = [context.studentName, ...context.studentName.split(/\s+/)]
+    .filter(name => name.length > 1);
+  const masked = {
+    ...context,
+    studentName: '[Student]',
+    className: '[Class]',
+    schoolName: '[School]',
+  };
+  return JSON.parse(JSON.stringify(masked, (key, value) => {
+    if (typeof value !== 'string' || ['studentName','className','schoolName','tone','length','assessmentType'].includes(key)) return value;
+    let text = value;
+    for (const name of names) text = text.replaceAll(name, '[Student]');
+    if (context.className) text = text.replaceAll(context.className, '[Class]');
+    if (context.schoolName) text = text.replaceAll(context.schoolName, '[School]');
+    return text;
+  })) as typeof masked;
+}
+
 app.post('/api/teacher/ai/build-report-prompt', async (c) => {
   const session = await requireTeacher(c);
   if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
@@ -1808,13 +1827,8 @@ app.post('/api/teacher/ai/build-report-prompt', async (c) => {
   const built = await buildStudentReportContext(c.env.DB, studentId, body);
   if (!built) return c.json({ error: 'Student not found.' }, 404);
 
-  if (body.pronouns !== undefined && built.context.pronouns !== (built.student.pronouns ?? '')) {
-    await c.env.DB.prepare('UPDATE students SET pronouns = ? WHERE id = ?')
-      .bind(built.context.pronouns, studentId)
-      .run();
-  }
-
-  const { webPrompt } = buildReportPrompts(built.context);
+  // Preview must not edit the teacher's stored student profile.
+  const { webPrompt } = buildReportPrompts(maskReport(built.context));
   return c.json({ ok: true, prompt: webPrompt });
 });
 
@@ -1849,7 +1863,7 @@ app.post('/api/teacher/ai/generate-report', async (c) => {
   }
 
   try {
-    const draft = await generateStudentReport(c.env, built.context, body.provider);
+    const draft = await generateStudentReport(c.env, maskReport(built.context), body.provider);
     return c.json({ ok: true, draft });
   } catch (err) {
     return c.json(

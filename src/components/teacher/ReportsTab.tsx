@@ -90,12 +90,13 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
 
   // Generation controls
   const [term, setTerm] = useState(settings.currentTerm);
+  const [preview,setPreview]=useState('');
   const [pronouns, setPronouns] = useState('');
   const [tone, setTone] = useState<'formal' | 'encouraging' | 'concise'>('formal');
   const [length, setLength] = useState<'short' | 'standard' | 'detailed'>('standard');
-  const [effortRating, setEffortRating] = useState('Very Good');
-  const [homeworkRating, setHomeworkRating] = useState('Consistent');
-  const [participationRating, setParticipationRating] = useState('Attentive');
+  const [effortRating, setEffortRating] = useState('');
+  const [homeworkRating, setHomeworkRating] = useState('');
+  const [participationRating, setParticipationRating] = useState('');
   const [teacherNotes, setTeacherNotes] = useState('');
 
   // Custom report format / template
@@ -153,6 +154,7 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
 
   const applyReportToForm = useCallback(
     (rep: StudentReportItem | null, studentPronouns: string) => {
+      setPreview('');
       if (rep) {
         setActiveReportId(rep.id);
         setTerm(rep.term || settings.currentTerm);
@@ -175,9 +177,9 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
         setStrengths('');
         setGrowthAreas('');
         setRecommendations('');
-        setEffortRating('Very Good');
-        setHomeworkRating('Consistent');
-        setParticipationRating('Attentive');
+        setEffortRating('');
+        setHomeworkRating('');
+        setParticipationRating('');
         setTeacherNotes('');
         setModelUsed('');
       }
@@ -227,12 +229,14 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
     }
   };
 
+  useEffect(()=>setPreview(''),[selectedStudentId,pronouns,term,tone,length,effortRating,homeworkRating,participationRating,teacherNotes,reportTemplate]);
   const handleGenerate = async () => {
     if (!profile) return;
     if (!ai.activeReady) {
-      notify('error', 'Configure an AI engine in Settings first, or use Copy Prompt for Gemini Web.');
+      notify('error', 'Configure an AI engine in Settings or copy a reviewed prompt.');
       return;
     }
+    if(!preview || !window.confirm('Send the reviewed report information to the selected provider?'))return;
     setGenerating(true);
     try {
       const res = await api.generateStudentReport({
@@ -247,11 +251,12 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
         teacherNotes,
         reportTemplate,
       });
-      setTitle(res.draft.title || `${term} Mathematics Progress Report`);
-      setSummary(res.draft.summary);
-      setStrengths(res.draft.strengths);
-      setGrowthAreas(res.draft.growth_areas);
-      setRecommendations(res.draft.recommendations);
+      const restore=(text:string)=>text.replaceAll('[Student]',()=>profile.student.name);
+      setTitle(restore(res.draft.title) || `${term} Mathematics Progress Report`);
+      setSummary(restore(res.draft.summary));
+      setStrengths(restore(res.draft.strengths));
+      setGrowthAreas(restore(res.draft.growth_areas));
+      setRecommendations(restore(res.draft.recommendations));
       setModelUsed(res.draft.model);
       notify('success', `Report generated with ${res.draft.model}.`);
     } catch (err) {
@@ -261,8 +266,8 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
     }
   };
 
-  // Option C: Copy complete formatted prompt & open Gemini Web (gemini.google.com)
-  const handleCopyForGeminiWeb = async () => {
+  // Preview the masked text before the teacher chooses whether to share it.
+  const handlePreviewPrompt = async () => {
     if (!profile) return;
     setCopyingPrompt(true);
     try {
@@ -278,11 +283,7 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
         teacherNotes,
         reportTemplate,
       });
-      await navigator.clipboard?.writeText(res.prompt);
-      setCopiedKey('prompt');
-      notify('success', 'Full prompt copied! Opening Gemini Web — press Ctrl+V to generate.');
-      window.open('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
-      window.setTimeout(() => setCopiedKey(null), 2500);
+      setPreview(res.prompt);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to build prompt.');
     } finally {
@@ -733,12 +734,15 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                 )}
               </div>
 
-              {/* Action Row: Built-in AI + Copy Prompt for Gemini Web */}
+              <div className="mt-4 rounded-xl bg-amber-50 p-3 text-xs leading-relaxed text-amber-950">Include only observations you have verified. Names and class labels are masked automatically. Check free text for identifying details before sharing.</div>
+              {preview && <div className="mt-3"><label className="text-xs font-bold" htmlFor="prompt-preview">Review the masked prompt</label>
+                <textarea id="prompt-preview" className="mt-2 block w-full rounded-xl border border-slate-200 bg-white p-3 text-xs" rows={12} readOnly value={preview}/>
+                <button className="mt-2 text-xs font-bold text-[#9b1c2e]" onClick={async()=>{try{await navigator.clipboard.writeText(preview);notify('success','Reviewed prompt copied.')}catch{notify('error','Select the prompt to copy it manually.')}}}>Copy reviewed prompt</button></div>}
               <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
                 <button
                   type="button"
                   disabled={copyingPrompt}
-                  onClick={handleCopyForGeminiWeb}
+                  onClick={handlePreviewPrompt}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-slate-100 px-3.5 py-2 text-xs font-semibold text-slate-800 transition hover:bg-slate-200/80 disabled:opacity-50"
                 >
                   {copiedKey === 'prompt' ? (
@@ -746,12 +750,12 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                   ) : (
                     <ExternalLink className="h-3.5 w-3.5" />
                   )}
-                  {copyingPrompt ? 'Building Prompt...' : 'Copy Prompt & Open Gemini Web'}
+                  {copyingPrompt ? 'Building Prompt...' : 'Preview masked prompt'}
                 </button>
 
                 <button
                   type="button"
-                  disabled={generating || !ai.activeReady}
+                  disabled={generating || !ai.activeReady || !preview}
                   onClick={handleGenerate}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#821626] disabled:opacity-50"
                 >
@@ -838,7 +842,7 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                   rows={6}
                   value={summary}
                   onChange={(e) => setSummary(e.target.value)}
-                  placeholder="Click Generate above, or paste your report from Gemini Web here to save & print..."
+                  placeholder="Write or paste your reviewed report here to save and print…"
                   className="w-full rounded-xl bg-slate-50 px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 ring-1 ring-slate-200 placeholder:text-slate-400 focus:bg-white focus:ring-[#9B1C2E] focus:outline-none"
                 />
               </div>

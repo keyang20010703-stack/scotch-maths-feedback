@@ -128,6 +128,31 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
   const [draftingAi, setDraftingAi] = useState(false);
   const [savingNote, setSavingNote] = useState(false);
 
+  type Sheet={scores:typeof scoreDrafts; marks:typeof qDrafts};
+  const keyDraft='scotch.feedback.marks.v1.'+assessmentId;
+  const [original,setOriginal]=useState<Sheet|null>(null);
+  const [history,setHistory]=useState<Sheet[]>([]);
+  const [draftStored,setDraftStored]=useState(false);
+  const changedTotals=!!original && JSON.stringify(original.scores)!==JSON.stringify(scoreDrafts);
+  const changedMarks=!!original && JSON.stringify(original.marks)!==JSON.stringify(qDrafts);
+  const dirty=changedTotals||changedMarks;
+  function checkpoint(){setHistory(h=>[...h.slice(-39),{scores:scoreDrafts,marks:qDrafts}])}
+  function undo(){
+    const snapshot=history[history.length-1];if(!snapshot)return;
+    setHistory(h=>h.slice(0,-1));setScoreDrafts(snapshot.scores);setQDrafts(snapshot.marks);
+  }
+  useEffect(()=>{
+    if(!original||!assessment||assessment.id!==assessmentId)return;
+    try{
+      if(dirty)sessionStorage.setItem(keyDraft,JSON.stringify({original,scores:scoreDrafts,marks:qDrafts}));
+      else sessionStorage.removeItem(keyDraft);
+      setDraftStored(dirty);
+    }catch{setDraftStored(false)}
+    if(!dirty)return;
+    const warn=(e:BeforeUnloadEvent)=>{e.preventDefault(); e.returnValue=true};
+    window.addEventListener('beforeunload',warn);
+    return ()=>window.removeEventListener('beforeunload',warn);
+  },[original,scoreDrafts,qDrafts,dirty,assessment,assessmentId]);
   const loadDetail = useCallback(async () => {
     try {
       const res = await api.getAssessmentDetail(assessmentId);
@@ -154,7 +179,14 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
           }
         }
       }
-      setQDrafts(nextQDrafts);
+      const base={scores:nextScoreDrafts,marks:nextQDrafts};
+      setOriginal(base);setHistory([]);setQDrafts(nextQDrafts);
+      try{
+        const draft=JSON.parse(sessionStorage.getItem('scotch.feedback.marks.v1.'+assessmentId)||'null');
+        if(draft && JSON.stringify(draft.original)===JSON.stringify(base)){
+          setScoreDrafts(draft.scores);setQDrafts(draft.marks);setHistory([base]);
+        }
+      }catch{ /* Continue with stored marks if browser storage is disabled. */ }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load assessment.');
     } finally {
@@ -262,6 +294,46 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
     return list;
   }, [entries, sortMode, standingByStudent]);
 
+  const navigate=(e:React.KeyboardEvent<HTMLInputElement>,studentId:number,col:number)=>{
+    if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();undo();return}
+    if(!['Enter','ArrowDown','ArrowUp','ArrowLeft','ArrowRight'].includes(e.key))return;
+    e.preventDefault();
+    let r=sortedEntries.findIndex(s=>s.student_id===studentId);
+    const delta=e.key==='ArrowUp'||(e.key==='Enter'&&e.shiftKey)?-1:['Enter','ArrowDown'].includes(e.key)?1:0;
+    const dest=col+(e.key==='ArrowLeft'?-1:e.key==='ArrowRight'?1:0);
+    if(dest<0||(col===0)!==(dest===0))return;
+    do{r+=delta}while(delta&&sortedEntries[r]&&scoreDrafts[sortedEntries[r].student_id]?.absent);
+    if(!sortedEntries[r])return;
+    const field=document.getElementById('mark-'+sortedEntries[r].student_id+'-'+dest) as HTMLInputElement|null;
+    field?.focus();field?.select();
+  };
+  function paste(e:React.ClipboardEvent<HTMLInputElement>,studentId:number,col:number){
+    e.preventDefault();
+    if(!assessment)return;
+    const rows=e.clipboardData.getData('text/plain').replace(/\r/g,'').replace(/\n$/,'').split('\n').map(r=>r.split('\t'));
+    const start=sortedEntries.findIndex(row=>row.student_id===studentId);
+    if(start<0||start+rows.length>sortedEntries.length||rows.some(r=>r.length!==rows[0].length||r.length>(col===0?1:questions.length-col+1))){
+      notify('error','The pasted range does not fit. No marks changed.');return;
+    }
+    const scores={...scoreDrafts},marks={...qDrafts};
+    if(!col && rows.some((row,i)=>scores[sortedEntries[start+i].student_id].absent && row[0].trim() && !/^(abs|absent)$/i.test(row[0].trim()))){notify('error','Clear the absence flag before assigning a mark. Nothing was pasted.');return}
+    for(const [i,row] of rows.entries()){
+      const st=sortedEntries[start+i];
+      for(const [j,raw] of row.entries()){
+        const text=raw.trim();
+        if(!text)continue;
+        const q=col?questions[col+j-1]:null;
+        const absent=!col&&/^(abs|absent)$/i.test(text);
+        if(!absent&&(!/^\d+(?:\.\d+)?$/.test(text)||Number(text)>(q?q.max_marks:assessment.max_score)*1.5||(q&&scores[st.student_id]?.absent))){
+          notify('error','Check the mark for '+st.student_name+'. Nothing was pasted.');return;
+        }
+        if(q)marks[q.id+':'+st.student_id]=text;
+        else scores[st.student_id]={scoreStr:absent?'':text,absent};
+      }
+    }
+    checkpoint();setScoreDrafts(scores);setQDrafts(marks);
+    notify('success','Pasted '+rows.length+' row(s). Review before saving.');
+  }
   // Live question/skill analytics computed from qDrafts
   const questionScoreMap = useMemo(() => {
     const map = new Map<string, number | null>();
@@ -295,14 +367,14 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
   }, [entries, standingByStudent]);
 
   const handleSaveQuickScores = async () => {
-    if (!assessment) return;
+    if (!assessment || changedMarks) return;
     const updates: Array<{ studentId: number; score: number | null; absent: boolean }> = [];
     for (const row of entries) {
       const draft = scoreDrafts[row.student_id];
       if (!draft) continue;
       const parsed =
         !draft.absent && draft.scoreStr.trim() !== '' ? Number(draft.scoreStr.trim()) : null;
-      if (parsed !== null && (!Number.isFinite(parsed) || parsed < 0)) {
+      if (parsed !== null && (!Number.isFinite(parsed) || parsed < 0 || parsed > assessment.max_score*1.5)) {
         notify('error', `Invalid score for ${row.student_name}`);
         return;
       }
@@ -316,6 +388,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
     setSavingBulk(true);
     try {
       await api.bulkSaveScores(assessment.id, updates);
+      try{sessionStorage.removeItem(keyDraft)}catch{}
       notify('success', `Saved scores for ${updates.length} students.`);
       await loadDetail();
       onChanged();
@@ -349,6 +422,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
   };
 
   const handleSaveQuestionConfig = async (e: React.FormEvent) => {
+    if(dirty){e.preventDefault();notify("error","Save your marks before changing the questions.");return}
     e.preventDefault();
     if (!assessment) return;
     const cleaned = qConfigRows
@@ -404,6 +478,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
     setSavingQMarks(true);
     try {
       await api.saveQuestionScores(assessment.id, payload, autoSumTotals);
+      try{sessionStorage.removeItem(keyDraft)}catch{}
       notify(
         'success',
         autoSumTotals
@@ -470,6 +545,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
   };
 
   const handleSaveStudentNote = async (e: React.FormEvent) => {
+    if(dirty){e.preventDefault();notify("error","Save your marks before saving a note.");return}
     e.preventDefault();
     if (!assessment || !noteStudent) return;
     const draft = scoreDrafts[noteStudent.student_id];
@@ -564,7 +640,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
         <div className="min-w-0">
           <button
             type="button"
-            onClick={onBack}
+            onClick={()=>{if(!dirty || window.confirm(draftStored?'Leave these marks as a draft in this tab?':'Discard unsaved changes?'))onBack()}}
             className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500 transition hover:text-slate-900"
           >
             <ChevronLeft className="h-3.5 w-3.5" />
@@ -717,6 +793,12 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
         )}
       </div>
 
+      <div className="flex flex-wrap items-center gap-3 rounded-xl bg-white px-4 py-3 text-xs text-slate-600">
+        <strong className={dirty?'text-amber-800':'text-emerald-800'} role="status">{dirty?(draftStored?'Unsaved · Draft stored in this tab':'Unsaved changes'):'Saved'}</strong>
+        <button disabled={!history.length||savingBulk||savingQMarks} onClick={undo} className="font-semibold disabled:opacity-40">↶ Undo</button>
+        <button disabled={!dirty||savingBulk||savingQMarks} onClick={()=>{if(original&&window.confirm('Discard draft changes?')){setScoreDrafts(original.scores);setQDrafts(original.marks);setHistory([])}}} className="font-semibold disabled:opacity-40">Discard draft</button>
+        <span>{changedMarks?'Save the question marks before editing totals.':changedTotals?'Save totals before editing question marks.':'Paste from Excel · Blank cells are skipped · Use ABS for absence · Enter moves down'}</span>
+      </div>
       {/* ================= TAB 1: QUICK SCORE SHEET ================= */}
       {activeSubTab === 'scores' && (
         <div className="overflow-hidden rounded-2xl bg-white ring-1 ring-slate-900/[0.06]">
@@ -729,7 +811,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
             </div>
             <button
               type="button"
-              disabled={savingBulk}
+              disabled={savingBulk||changedMarks}
               onClick={handleSaveQuickScores}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#821626] disabled:opacity-50"
             >
@@ -738,7 +820,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
             </button>
           </div>
 
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto mark-sheet">
             <table className="w-full text-left text-sm">
               <thead className="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
@@ -778,14 +860,12 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
                             step="0.5"
                             min="0"
                             max={assessment.max_score * 1.5}
-                            disabled={draft.absent}
+                            id={'mark-'+row.student_id+'-0'} aria-label={'Score for '+row.student_name}
+                            onKeyDown={e=>navigate(e,row.student_id,0)}
+                            onPaste={e=>paste(e,row.student_id,0)}
+                            disabled={draft.absent||savingBulk||changedMarks}
                             value={draft.absent ? '' : draft.scoreStr}
-                            onChange={(e) =>
-                              setScoreDrafts((prev) => ({
-                                ...prev,
-                                [row.student_id]: { ...draft, scoreStr: e.target.value },
-                              }))
-                            }
+                            onChange={(e)=>{checkpoint(); const value=e.target.value, checked=e.target.checked; setScoreDrafts(prev=>({...prev,[row.student_id]: { ...draft, scoreStr: value },}))}}
                             placeholder="—"
                             className="font-mono-num w-24 rounded-lg bg-slate-50 px-2.5 py-1.5 text-sm font-semibold text-slate-900 ring-1 ring-slate-200 focus:bg-white focus:ring-[#9B1C2E] focus:outline-none disabled:opacity-40"
                           />
@@ -832,13 +912,8 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
                         <td className="px-4 py-2.5 text-center">
                           <input
                             type="checkbox"
-                            checked={draft.absent}
-                            onChange={(e) =>
-                              setScoreDrafts((prev) => ({
-                                ...prev,
-                                [row.student_id]: { ...draft, absent: e.target.checked },
-                              }))
-                            }
+                            checked={draft.absent} disabled={savingBulk||changedMarks} aria-label={"Absent: "+row.student_name}
+                            onChange={(e)=>{checkpoint(); const value=e.target.value, checked=e.target.checked; setScoreDrafts(prev=>({...prev,[row.student_id]: { ...draft, absent: checked },}))}}
                             className="h-4 w-4 rounded accent-[#9B1C2E]"
                           />
                         </td>
@@ -939,7 +1014,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={savingQMarks}
+                    disabled={savingQMarks||changedTotals}
                     onClick={handleSaveQuestionMarks}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#821626] disabled:opacity-50"
                   >
@@ -949,7 +1024,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto mark-sheet">
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-slate-100 bg-slate-50/80 text-slate-500">
                     <tr>
@@ -1005,7 +1080,7 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
                               </span>
                             )}
                           </td>
-                          {questions.map((q) => {
+                          {questions.map((q,colIdx) => {
                             const key = `${q.id}:${row.student_id}`;
                             const valStr = qDrafts[key] ?? '';
                             const num = valStr.trim() !== '' && Number.isFinite(Number(valStr)) ? Number(valStr) : null;
@@ -1017,14 +1092,13 @@ export const AssessmentMarkingView: React.FC<AssessmentMarkingViewProps> = ({
                                   step="0.5"
                                   min="0"
                                   max={q.max_marks * 1.5}
-                                  disabled={absent}
+                                  id={'mark-'+row.student_id+'-'+(colIdx+1)}
+                                  aria-label={row.student_name+' '+q.label}
+                                  onKeyDown={e=>navigate(e,row.student_id,colIdx+1)}
+                                  onPaste={e=>paste(e,row.student_id,colIdx+1)}
+                                  disabled={absent||savingQMarks||changedTotals}
                                   value={absent ? '' : valStr}
-                                  onChange={(e) =>
-                                    setQDrafts((prev) => ({
-                                      ...prev,
-                                      [key]: e.target.value,
-                                    }))
-                                  }
+                                  onChange={(e)=>{checkpoint(); const value=e.target.value, checked=e.target.checked; setQDrafts(prev=>({...prev,[key]: value,}))}}
                                   placeholder="—"
                                   className={`font-mono-num w-16 rounded-lg px-2 py-1.5 text-center text-xs ring-1 transition focus:ring-[#9B1C2E] focus:outline-none disabled:opacity-35 ${colorCls}`}
                                 />
