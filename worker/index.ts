@@ -1,23 +1,27 @@
 import { Hono, type Context } from 'hono';
-import type { AuthSession, Env } from './types';
+import type { AiProvider, AuthSession, Env } from './types';
 import {
   clearSessionCookie,
   createSession,
   deleteSession,
   getSession,
   hashSecret,
+  randomToken,
   setSessionCookie,
   verifySecret,
 } from './auth';
 import { ensureSeeded, getPublicSettings, getSetting, setSetting } from './seed';
 import {
   ALLOWED_GEMINI_MODELS,
-  draftEntryFeedbackWithGemini,
-  generateStudentReportWithGemini,
+  buildReportPrompts,
+  draftEntryFeedback,
+  generateStudentReport,
   getAiStatus,
   normalizeModel,
-  testGeminiConnection,
+  normalizeProvider,
+  testAiConnection,
 } from './ai';
+import { computeCohortStats, computeStudentStanding, type CohortBand } from './stats';
 
 type AppEnv = {
   Bindings: Env;
@@ -33,10 +37,29 @@ async function readJson<T extends Record<string, unknown>>(c: Context<AppEnv>): 
   }
 }
 
+async function requireTeacher(c: Context<AppEnv>): Promise<AuthSession | null> {
+  const session = await getSession(c);
+  if (!session || session.role !== 'teacher') return null;
+  return session;
+}
+
+function generateInternalStudentCode(): string {
+  return `ST-${randomToken(4).toUpperCase()}`;
+}
+
+function normalizeStudentName(raw: string): string {
+  const trimmed = raw.trim().replace(/\s+/g, ' ');
+  if (trimmed.includes(',')) {
+    const [last, first] = trimmed.split(',').map((s) => s.trim());
+    if (first && last) return `${first} ${last}`;
+  }
+  return trimmed;
+}
+
 async function getStudentById(db: D1Database, studentId: number) {
   return db
     .prepare(
-      `SELECT s.id, s.class_id, c.name as class_name, c.year_level, s.student_code, s.name, s.pronouns, s.active
+      `SELECT s.id, s.class_id, c.name as class_name, c.year_level, s.student_code, s.name, s.pronouns, s.active, s.created_at
        FROM students s
        JOIN classes c ON c.id = s.class_id
        WHERE s.id = ?`
@@ -51,58 +74,252 @@ async function getStudentById(db: D1Database, studentId: number) {
       name: string;
       pronouns: string;
       active: number;
+      created_at: string;
     }>();
 }
 
-async function generateStudentCode(db: D1Database, className: string): Promise<string> {
-  const digitMatch = className.match(/\d+/);
-  const yearPrefix = digitMatch ? digitMatch[0].slice(0, 2) : '10';
-  for (let attempt = 0; attempt < 50; attempt++) {
-    const num = Math.floor(10 + Math.random() * 89);
-    const code = `SC${yearPrefix}${num}`;
-    const existing = await db
-      .prepare('SELECT id FROM students WHERE student_code = ?')
-      .bind(code)
-      .first();
-    if (!existing) return code;
+async function buildStudentSkillProfile(db: D1Database, studentId: number) {
+  const { results } = await db
+    .prepare(
+      `SELECT
+         COALESCE(NULLIF(TRIM(aq.skill_tag), ''), aq.label) as skill,
+         SUM(qs.marks) as earned,
+         SUM(aq.max_marks) as possible
+       FROM question_scores qs
+       JOIN assessment_questions aq ON aq.id = qs.question_id
+       WHERE qs.student_id = ? AND qs.marks IS NOT NULL AND aq.max_marks > 0
+       GROUP BY COALESCE(NULLIF(TRIM(aq.skill_tag), ''), aq.label)`
+    )
+    .bind(studentId)
+    .all<{ skill: string; earned: number; possible: number }>();
+
+  const strongSkills: Array<{ skill: string; pct: number }> = [];
+  const zpdSkills: Array<{ skill: string; pct: number }> = [];
+  const gapSkills: Array<{ skill: string; pct: number }> = [];
+
+  for (const row of results) {
+    const pct = Math.round((row.earned / row.possible) * 1000) / 10;
+    if (pct >= 80) strongSkills.push({ skill: row.skill, pct });
+    else if (pct >= 50) zpdSkills.push({ skill: row.skill, pct });
+    else gapSkills.push({ skill: row.skill, pct });
   }
-  return `SC${Date.now().toString().slice(-5)}`;
+
+  strongSkills.sort((a, b) => b.pct - a.pct);
+  zpdSkills.sort((a, b) => b.pct - a.pct);
+  gapSkills.sort((a, b) => a.pct - b.pct);
+
+  return { strongSkills, zpdSkills, gapSkills };
 }
 
-function generatePin(): string {
-  return String(Math.floor(1000 + Math.random() * 9000));
-}
-
-function validatePin(pin: string): string | null {
-  const trimmed = pin.trim();
-  if (trimmed.length < 4 || trimmed.length > 20) {
-    return 'PIN / passcode must be between 4 and 20 characters.';
+async function buildStudentReportContext(
+  db: D1Database,
+  studentId: number,
+  opts: {
+    term?: string;
+    pronouns?: string;
+    tone?: 'formal' | 'encouraging' | 'concise';
+    length?: 'short' | 'standard' | 'detailed';
+    effortRating?: string;
+    homeworkRating?: string;
+    participationRating?: string;
+    teacherNotes?: string;
+    reportTemplate?: string;
   }
-  if (/\s/.test(trimmed)) {
-    return 'PIN / passcode cannot contain spaces.';
+) {
+  const student = await getStudentById(db, studentId);
+  if (!student) return null;
+
+  const [settings, { results: classAssessments }, { results: classEntries }, { results: noteRows }, skillProfile] =
+    await Promise.all([
+      getPublicSettings(db),
+      db
+        .prepare(
+          `SELECT id, title, assessment_type, category, assessment_date, term, max_score, topic_focus
+           FROM assessments
+           WHERE class_id = ?
+           ORDER BY assessment_date ASC, id ASC`
+        )
+        .bind(student.class_id)
+        .all<{
+          id: number;
+          title: string;
+          assessment_type: 'summative' | 'formative';
+          category: string;
+          assessment_date: string;
+          term: string;
+          max_score: number;
+          topic_focus: string;
+        }>(),
+      db
+        .prepare(
+          `SELECT fe.assessment_id, fe.student_id, fe.score, fe.absent, fe.mastery_level,
+                  fe.comment, fe.strengths, fe.next_steps
+           FROM feedback_entries fe
+           JOIN assessments a ON a.id = fe.assessment_id
+           WHERE a.class_id = ?`
+        )
+        .bind(student.class_id)
+        .all<{
+          assessment_id: number;
+          student_id: number;
+          score: number | null;
+          absent: number;
+          mastery_level: string;
+          comment: string;
+          strengths: string;
+          next_steps: string;
+        }>(),
+      db
+        .prepare(
+          `SELECT title, body, created_at FROM general_notes WHERE student_id = ? ORDER BY created_at ASC`
+        )
+        .bind(studentId)
+        .all<{ title: string; body: string; created_at: string }>(),
+      buildStudentSkillProfile(db, studentId),
+    ]);
+
+  // Group all entries by assessment to compute real cohort standing & Z-scores
+  const entriesByAssessment = new Map<number, typeof classEntries>();
+  for (const e of classEntries) {
+    const arr = entriesByAssessment.get(e.assessment_id) ?? [];
+    arr.push(e);
+    entriesByAssessment.set(e.assessment_id, arr);
   }
-  return null;
+
+  const assessments = [];
+  const summativePcts: number[] = [];
+  const formativePcts: number[] = [];
+  const zScores: number[] = [];
+
+  for (const a of classAssessments) {
+    const cohortRows = entriesByAssessment.get(a.id) ?? [];
+    const mine = cohortRows.find((r) => r.student_id === studentId);
+    if (!mine) continue;
+    if (
+      mine.score === null &&
+      mine.absent === 0 &&
+      !mine.comment.trim() &&
+      !mine.strengths.trim() &&
+      !mine.next_steps.trim()
+    ) {
+      continue;
+    }
+
+    const cohortPcts = cohortRows
+      .filter((r) => r.absent === 0 && r.score !== null && a.max_score > 0)
+      .map((r) => Math.round(((r.score as number) / a.max_score) * 1000) / 10);
+
+    const myPct =
+      mine.absent === 0 && mine.score !== null && a.max_score > 0
+        ? Math.round((mine.score / a.max_score) * 1000) / 10
+        : null;
+
+    const standing = computeStudentStanding(myPct, cohortPcts);
+    const aType = a.assessment_type === 'formative' ? 'formative' : 'summative';
+
+    if (myPct !== null) {
+      if (aType === 'summative') summativePcts.push(myPct);
+      else formativePcts.push(myPct);
+    }
+    if (standing.zScore !== null && aType === 'summative') {
+      zScores.push(standing.zScore);
+    }
+
+    assessments.push({
+      title: a.title,
+      assessmentType: aType as 'summative' | 'formative',
+      category: a.category,
+      date: a.assessment_date,
+      topicFocus: a.topic_focus || '',
+      score: mine.score,
+      maxScore: a.max_score,
+      percentage: myPct,
+      absent: mine.absent === 1,
+      band: standing.band,
+      zScore: standing.zScore,
+      masteryLevel: mine.mastery_level || '',
+      comment: mine.comment || '',
+      strengths: mine.strengths || '',
+      nextSteps: mine.next_steps || '',
+    });
+  }
+
+  const summativeAvgPct =
+    summativePcts.length > 0
+      ? Math.round((summativePcts.reduce((s, v) => s + v, 0) / summativePcts.length) * 10) / 10
+      : null;
+  const formativeAvgPct =
+    formativePcts.length > 0
+      ? Math.round((formativePcts.reduce((s, v) => s + v, 0) / formativePcts.length) * 10) / 10
+      : null;
+  const meanZScore =
+    zScores.length > 0
+      ? Math.round((zScores.reduce((s, v) => s + v, 0) / zScores.length) * 100) / 100
+      : null;
+
+  // Overall summative cohort standing in class
+  const sumByStudent = new Map<number, number[]>();
+  for (const a of classAssessments) {
+    if (a.assessment_type === 'formative') continue;
+    for (const r of entriesByAssessment.get(a.id) ?? []) {
+      if (r.absent === 0 && r.score !== null && a.max_score > 0) {
+        const list = sumByStudent.get(r.student_id) ?? [];
+        list.push((r.score / a.max_score) * 100);
+        sumByStudent.set(r.student_id, list);
+      }
+    }
+  }
+  const classSummativeAvgs = Array.from(sumByStudent.values()).map(
+    (vals) => vals.reduce((s, v) => s + v, 0) / vals.length
+  );
+  const overallStanding = computeStudentStanding(summativeAvgPct, classSummativeAvgs);
+
+  const term = String(opts.term ?? settings.currentTerm).trim() || settings.currentTerm;
+  const pronouns = String(opts.pronouns ?? student.pronouns ?? '').trim();
+
+  return {
+    student,
+    context: {
+      schoolName: settings.teacherName || 'Scotch College Mathematics',
+      studentName: student.name,
+      className: student.class_name,
+      yearLevel: student.year_level,
+      term,
+      pronouns,
+      tone: (opts.tone === 'encouraging' || opts.tone === 'concise'
+        ? opts.tone
+        : 'formal') as 'formal' | 'encouraging' | 'concise',
+      length: (opts.length === 'short' || opts.length === 'detailed'
+        ? opts.length
+        : 'standard') as 'short' | 'standard' | 'detailed',
+      effortRating: String(opts.effortRating ?? '').trim(),
+      homeworkRating: String(opts.homeworkRating ?? '').trim(),
+      participationRating: String(opts.participationRating ?? '').trim(),
+      teacherNotes: String(opts.teacherNotes ?? '').trim(),
+      reportTemplate:
+        opts.reportTemplate !== undefined ? opts.reportTemplate : settings.reportTemplate,
+      summativeAvgPct,
+      formativeAvgPct,
+      meanZScore,
+      cohortStanding: overallStanding.band,
+      assessments,
+      skillProfile,
+      generalNotes: noteRows.map((n) => ({
+        title: n.title,
+        body: n.body,
+        date: n.created_at.slice(0, 10),
+      })),
+    },
+  };
 }
 
-async function requireTeacher(c: Context<AppEnv>): Promise<AuthSession | null> {
-  const session = await getSession(c);
-  if (!session || session.role !== 'teacher') return null;
-  return session;
-}
-
-async function requireStudent(c: Context<AppEnv>): Promise<AuthSession | null> {
-  const session = await getSession(c);
-  if (!session || session.role !== 'student' || !session.studentId) return null;
-  return session;
-}
-
-// Seed on first API request
+// Seed defaults on first API request
 app.use('/api/*', async (c, next) => {
   await ensureSeeded(c.env.DB);
   await next();
 });
 
-// ================= PUBLIC & AUTH =================
+// ================= AUTH (TEACHER ONLY) =================
 
 app.get('/api/bootstrap', async (c) => {
   const settings = await getPublicSettings(c.env.DB);
@@ -112,103 +329,13 @@ app.get('/api/bootstrap', async (c) => {
     return c.json({
       authenticated: true,
       role: 'teacher',
-      student: null,
       settings,
-    });
-  }
-
-  if (session?.role === 'student' && session.studentId) {
-    const student = await getStudentById(c.env.DB, session.studentId);
-    if (student && student.active === 1) {
-      return c.json({
-        authenticated: true,
-        role: 'student',
-        student,
-        settings,
-      });
-    }
-    await deleteSession(c.env.DB, session.token);
-    clearSessionCookie(c);
-  }
-
-  // Only expose minimal class/student picker list if teacher explicitly enabled it
-  if (settings.allowNamePicker) {
-    const [{ results: classes }, { results: roster }] = await Promise.all([
-      c.env.DB.prepare(
-        'SELECT id, name, year_level, term FROM classes WHERE archived = 0 ORDER BY year_level, name'
-      ).all<{ id: number; name: string; year_level: string; term: string }>(),
-      c.env.DB.prepare(
-        `SELECT s.id, s.class_id, s.student_code, s.name
-         FROM students s
-         JOIN classes c ON c.id = s.class_id
-         WHERE s.active = 1 AND c.archived = 0
-         ORDER BY s.name`
-      ).all<{ id: number; class_id: number; student_code: string; name: string }>(),
-    ]);
-
-    return c.json({
-      authenticated: false,
-      role: null,
-      student: null,
-      settings,
-      classes,
-      roster,
     });
   }
 
   return c.json({
     authenticated: false,
     role: null,
-    student: null,
-    settings,
-  });
-});
-
-app.post('/api/auth/student-login', async (c) => {
-  const body = await readJson<{ studentId: number; studentCode: string; pin: string }>(c);
-  const pin = String(body.pin ?? '').trim();
-  if (!pin) {
-    return c.json({ error: 'Please enter your PIN.' }, 400);
-  }
-
-  let row: { id: number; pin_hash: string; active: number } | null = null;
-  if (typeof body.studentId === 'number' && Number.isInteger(body.studentId)) {
-    const settings = await getPublicSettings(c.env.DB);
-    if (!settings.allowNamePicker) {
-      return c.json({ error: 'Please sign in with your Student Code.' }, 403);
-    }
-    row = await c.env.DB.prepare('SELECT id, pin_hash, active FROM students WHERE id = ?')
-      .bind(body.studentId)
-      .first();
-  } else if (body.studentCode && body.studentCode.trim()) {
-    row = await c.env.DB.prepare('SELECT id, pin_hash, active FROM students WHERE UPPER(student_code) = ?')
-      .bind(body.studentCode.trim().toUpperCase())
-      .first();
-  } else {
-    return c.json({ error: 'Please enter your Student Code.' }, 400);
-  }
-
-  if (!row || row.active !== 1) {
-    return c.json({ error: 'Invalid student code or PIN.' }, 401);
-  }
-
-  const valid = await verifySecret(pin, row.pin_hash);
-  if (!valid) {
-    return c.json({ error: 'Invalid student code or PIN.' }, 401);
-  }
-
-  const token = await createSession(c.env.DB, 'student', row.id);
-  setSessionCookie(c, token);
-
-  const [student, settings] = await Promise.all([
-    getStudentById(c.env.DB, row.id),
-    getPublicSettings(c.env.DB),
-  ]);
-
-  return c.json({
-    authenticated: true,
-    role: 'student',
-    student,
     settings,
   });
 });
@@ -233,7 +360,6 @@ app.post('/api/auth/teacher-login', async (c) => {
   return c.json({
     authenticated: true,
     role: 'teacher',
-    student: null,
     settings,
   });
 });
@@ -247,239 +373,7 @@ app.post('/api/auth/logout', async (c) => {
   return c.json({ ok: true });
 });
 
-// ================= STUDENT PORTAL (STRICTLY SCOPED TO session.studentId) =================
-
-app.get('/api/student/dashboard', async (c) => {
-  const session = await requireStudent(c);
-  if (!session || !session.studentId) {
-    return c.json({ error: 'Authentication required.' }, 401);
-  }
-
-  const student = await getStudentById(c.env.DB, session.studentId);
-  if (!student || student.active !== 1) {
-    await deleteSession(c.env.DB, session.token);
-    clearSessionCookie(c);
-    return c.json({ error: 'Account inactive.' }, 401);
-  }
-
-  const [settings, { results: resultsRows }, { results: noteRows }, { results: reportRows }] =
-    await Promise.all([
-      getPublicSettings(c.env.DB),
-      c.env.DB.prepare(
-        `SELECT
-           fe.id as entry_id,
-           a.id as assessment_id,
-           a.title,
-           a.category,
-           a.assessment_date,
-           a.term,
-           a.max_score,
-           a.topic_focus,
-           a.description,
-           fe.score,
-           fe.absent,
-           fe.mastery_level,
-           fe.comment,
-           fe.strengths,
-           fe.next_steps,
-           fe.student_read_at,
-           fe.student_reflection,
-           fe.updated_at
-         FROM feedback_entries fe
-         JOIN assessments a ON a.id = fe.assessment_id
-         WHERE fe.student_id = ?
-           AND a.published = 1
-           AND (
-             fe.score IS NOT NULL
-             OR fe.absent = 1
-             OR TRIM(fe.comment) != ''
-             OR TRIM(fe.strengths) != ''
-             OR TRIM(fe.next_steps) != ''
-           )
-         ORDER BY a.assessment_date DESC, a.id DESC`
-      )
-        .bind(session.studentId)
-        .all(),
-      c.env.DB.prepare(
-        `SELECT id, term, title, body, student_read_at, student_reflection, created_at, updated_at
-         FROM general_notes
-         WHERE student_id = ? AND published = 1
-         ORDER BY created_at DESC, id DESC`
-      )
-        .bind(session.studentId)
-        .all(),
-      c.env.DB.prepare(
-        `SELECT id, term, title, summary, strengths, growth_areas, recommendations,
-                effort_rating, homework_rating, participation_rating,
-                student_read_at, created_at, updated_at
-         FROM student_reports
-         WHERE student_id = ? AND published = 1
-         ORDER BY updated_at DESC, id DESC`
-      )
-        .bind(session.studentId)
-        .all(),
-    ]);
-
-  return c.json({
-    student,
-    settings,
-    results: resultsRows,
-    notes: noteRows,
-    reports: reportRows,
-  });
-});
-
-app.post('/api/student/reports/:reportId/acknowledge', async (c) => {
-  const session = await requireStudent(c);
-  if (!session || !session.studentId) {
-    return c.json({ error: 'Authentication required.' }, 401);
-  }
-
-  const reportId = Number(c.req.param('reportId'));
-  if (!Number.isInteger(reportId)) {
-    return c.json({ error: 'Invalid report ID.' }, 400);
-  }
-
-  const owned = await c.env.DB.prepare(
-    'SELECT id, student_read_at FROM student_reports WHERE id = ? AND student_id = ? AND published = 1'
-  )
-    .bind(reportId, session.studentId)
-    .first<{ id: number; student_read_at: string | null }>();
-
-  if (!owned) {
-    return c.json({ error: 'Report not found.' }, 404);
-  }
-
-  const readAt = owned.student_read_at ?? new Date().toISOString();
-  await c.env.DB.prepare(
-    'UPDATE student_reports SET student_read_at = ? WHERE id = ? AND student_id = ?'
-  )
-    .bind(readAt, reportId, session.studentId)
-    .run();
-
-  return c.json({ ok: true, student_read_at: readAt });
-});
-
-app.post('/api/student/results/:entryId/acknowledge', async (c) => {
-  const session = await requireStudent(c);
-  if (!session || !session.studentId) {
-    return c.json({ error: 'Authentication required.' }, 401);
-  }
-
-  const entryId = Number(c.req.param('entryId'));
-  if (!Number.isInteger(entryId)) {
-    return c.json({ error: 'Invalid result ID.' }, 400);
-  }
-
-  const body = await readJson<{ reflection: string }>(c);
-  const settings = await getPublicSettings(c.env.DB);
-
-  // Verify ownership AND published status strictly on server
-  const owned = await c.env.DB.prepare(
-    `SELECT fe.id, fe.student_read_at, fe.student_reflection
-     FROM feedback_entries fe
-     JOIN assessments a ON a.id = fe.assessment_id
-     WHERE fe.id = ? AND fe.student_id = ? AND a.published = 1`
-  )
-    .bind(entryId, session.studentId)
-    .first<{ id: number; student_read_at: string | null; student_reflection: string }>();
-
-  if (!owned) {
-    return c.json({ error: 'Feedback entry not found.' }, 404);
-  }
-
-  const now = new Date().toISOString();
-  const readAt = owned.student_read_at ?? now;
-  const reflection =
-    settings.allowStudentReflection && typeof body.reflection === 'string'
-      ? body.reflection.trim().slice(0, 500)
-      : owned.student_reflection;
-
-  await c.env.DB.prepare(
-    'UPDATE feedback_entries SET student_read_at = ?, student_reflection = ? WHERE id = ? AND student_id = ?'
-  )
-    .bind(readAt, reflection, entryId, session.studentId)
-    .run();
-
-  return c.json({ ok: true, student_read_at: readAt, student_reflection: reflection });
-});
-
-app.post('/api/student/notes/:noteId/acknowledge', async (c) => {
-  const session = await requireStudent(c);
-  if (!session || !session.studentId) {
-    return c.json({ error: 'Authentication required.' }, 401);
-  }
-
-  const noteId = Number(c.req.param('noteId'));
-  if (!Number.isInteger(noteId)) {
-    return c.json({ error: 'Invalid note ID.' }, 400);
-  }
-
-  const body = await readJson<{ reflection: string }>(c);
-  const settings = await getPublicSettings(c.env.DB);
-
-  const owned = await c.env.DB.prepare(
-    'SELECT id, student_read_at, student_reflection FROM general_notes WHERE id = ? AND student_id = ? AND published = 1'
-  )
-    .bind(noteId, session.studentId)
-    .first<{ id: number; student_read_at: string | null; student_reflection: string }>();
-
-  if (!owned) {
-    return c.json({ error: 'Note not found.' }, 404);
-  }
-
-  const now = new Date().toISOString();
-  const readAt = owned.student_read_at ?? now;
-  const reflection =
-    settings.allowStudentReflection && typeof body.reflection === 'string'
-      ? body.reflection.trim().slice(0, 500)
-      : owned.student_reflection;
-
-  await c.env.DB.prepare(
-    'UPDATE general_notes SET student_read_at = ?, student_reflection = ? WHERE id = ? AND student_id = ?'
-  )
-    .bind(readAt, reflection, noteId, session.studentId)
-    .run();
-
-  return c.json({ ok: true, student_read_at: readAt, student_reflection: reflection });
-});
-
-app.post('/api/student/change-pin', async (c) => {
-  const session = await requireStudent(c);
-  if (!session || !session.studentId) {
-    return c.json({ error: 'Authentication required.' }, 401);
-  }
-
-  const body = await readJson<{ currentPin: string; newPin: string }>(c);
-  const currentPin = String(body.currentPin ?? '').trim();
-  const newPin = String(body.newPin ?? '').trim();
-
-  const pinErr = validatePin(newPin);
-  if (pinErr) {
-    return c.json({ error: pinErr }, 400);
-  }
-
-  const row = await c.env.DB.prepare('SELECT pin_hash FROM students WHERE id = ?')
-    .bind(session.studentId)
-    .first<{ pin_hash: string }>();
-
-  if (!row || !(await verifySecret(currentPin, row.pin_hash))) {
-    return c.json({ error: 'Current PIN is incorrect.' }, 400);
-  }
-
-  const nextHash = await hashSecret(newPin);
-  await c.env.DB.batch([
-    c.env.DB.prepare('UPDATE students SET pin_hash = ? WHERE id = ?').bind(nextHash, session.studentId),
-    c.env.DB.prepare('DELETE FROM sessions WHERE student_id = ? AND token != ?').bind(
-      session.studentId,
-      session.token
-    ),
-  ]);
-
-  return c.json({ ok: true });
-});
-
-// ================= TEACHER PORTAL =================
+// ================= TEACHER OVERVIEW & ANALYTICS =================
 
 app.get('/api/teacher/overview', async (c) => {
   const session = await requireTeacher(c);
@@ -488,89 +382,221 @@ app.get('/api/teacher/overview', async (c) => {
   const [
     settings,
     ai,
-    { results: classes },
-    { results: students },
-    { results: assessments },
+    { results: classRows },
+    { results: studentRows },
+    { results: assessmentRows },
+    { results: entryRows },
+    { results: questionCounts },
     { results: templates },
     { results: reports },
-    readStats,
   ] = await Promise.all([
     getPublicSettings(c.env.DB),
     getAiStatus(c.env),
     c.env.DB.prepare(
-      `SELECT
-         c.id, c.name, c.year_level, c.term, c.archived, c.created_at,
-         (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id AND s.active = 1) as student_count,
-         (SELECT COUNT(*) FROM assessments a WHERE a.class_id = c.id) as assessment_count
-       FROM classes c
-       WHERE c.archived = 0
-       ORDER BY c.year_level, c.name`
-    ).all(),
+      'SELECT id, name, year_level, term, archived, created_at FROM classes WHERE archived = 0 ORDER BY year_level, name'
+    ).all<{
+      id: number;
+      name: string;
+      year_level: string;
+      term: string;
+      archived: number;
+      created_at: string;
+    }>(),
     c.env.DB.prepare(
-      `SELECT
-         s.id, s.class_id, c.name as class_name, c.year_level, s.student_code, s.name, s.pronouns, s.active, s.created_at,
-         (SELECT COUNT(*) FROM feedback_entries fe WHERE fe.student_id = s.id AND fe.score IS NOT NULL AND fe.absent = 0) as graded_count,
-         (SELECT ROUND(AVG((fe.score * 100.0) / a.max_score), 1)
-            FROM feedback_entries fe
-            JOIN assessments a ON a.id = fe.assessment_id
-           WHERE fe.student_id = s.id AND fe.score IS NOT NULL AND fe.absent = 0 AND a.max_score > 0) as avg_percentage,
-         (SELECT COUNT(*)
-            FROM feedback_entries fe
-            JOIN assessments a ON a.id = fe.assessment_id
-           WHERE fe.student_id = s.id AND a.published = 1 AND fe.student_read_at IS NULL
-             AND (fe.score IS NOT NULL OR fe.absent = 1 OR TRIM(fe.comment) != '' OR TRIM(fe.strengths) != '' OR TRIM(fe.next_steps) != '')) as unread_count,
-         (SELECT COUNT(*) FROM general_notes gn WHERE gn.student_id = s.id) as notes_count,
-         (SELECT COUNT(*) FROM student_reports sr WHERE sr.student_id = s.id) as reports_count,
-         (SELECT sr.published FROM student_reports sr WHERE sr.student_id = s.id ORDER BY sr.updated_at DESC, sr.id DESC LIMIT 1) as latest_report_published
+      `SELECT s.id, s.class_id, c.name as class_name, c.year_level, s.name, s.pronouns, s.active, s.created_at,
+              (SELECT COUNT(*) FROM student_reports sr WHERE sr.student_id = s.id) as reports_count,
+              (SELECT COUNT(*) FROM general_notes gn WHERE gn.student_id = s.id) as notes_count
        FROM students s
        JOIN classes c ON c.id = s.class_id
-       WHERE c.archived = 0
+       WHERE c.archived = 0 AND s.active = 1
        ORDER BY c.year_level, c.name, s.name`
-    ).all(),
+    ).all<{
+      id: number;
+      class_id: number;
+      class_name: string;
+      year_level: string;
+      name: string;
+      pronouns: string;
+      active: number;
+      created_at: string;
+      reports_count: number;
+      notes_count: number;
+    }>(),
     c.env.DB.prepare(
-      `SELECT
-         a.id, a.class_id, c.name as class_name, c.year_level,
-         a.title, a.category, a.assessment_date, a.term, a.max_score,
-         a.topic_focus, a.description, a.published, a.created_at, a.updated_at,
-         (SELECT COUNT(*) FROM students s WHERE s.class_id = a.class_id AND s.active = 1) as total_students,
-         (SELECT COUNT(*) FROM feedback_entries fe WHERE fe.assessment_id = a.id AND (fe.score IS NOT NULL OR fe.absent = 1)) as graded_count,
-         (SELECT COUNT(*) FROM feedback_entries fe WHERE fe.assessment_id = a.id AND (TRIM(fe.comment) != '' OR TRIM(fe.strengths) != '' OR TRIM(fe.next_steps) != '')) as feedback_count,
-         (SELECT COUNT(*) FROM feedback_entries fe WHERE fe.assessment_id = a.id AND fe.student_read_at IS NOT NULL) as read_count,
-         (SELECT ROUND(AVG((fe.score * 100.0) / a.max_score), 1)
-            FROM feedback_entries fe
-           WHERE fe.assessment_id = a.id AND fe.score IS NOT NULL AND fe.absent = 0 AND a.max_score > 0) as avg_percentage
+      `SELECT a.id, a.class_id, c.name as class_name, c.year_level,
+              a.title, a.assessment_type, a.category, a.assessment_date, a.term, a.max_score,
+              a.topic_focus, a.description, a.created_at, a.updated_at
        FROM assessments a
        JOIN classes c ON c.id = a.class_id
        WHERE c.archived = 0
        ORDER BY a.assessment_date DESC, a.id DESC`
-    ).all(),
+    ).all<{
+      id: number;
+      class_id: number;
+      class_name: string;
+      year_level: string;
+      title: string;
+      assessment_type: 'summative' | 'formative';
+      category: string;
+      assessment_date: string;
+      term: string;
+      max_score: number;
+      topic_focus: string;
+      description: string;
+      created_at: string;
+      updated_at: string;
+    }>(),
+    c.env.DB.prepare(
+      `SELECT fe.assessment_id, fe.student_id, fe.score, fe.absent
+       FROM feedback_entries fe
+       JOIN assessments a ON a.id = fe.assessment_id
+       JOIN classes c ON c.id = a.class_id
+       WHERE c.archived = 0`
+    ).all<{ assessment_id: number; student_id: number; score: number | null; absent: number }>(),
+    c.env.DB.prepare(
+      'SELECT assessment_id, COUNT(*) as c FROM assessment_questions GROUP BY assessment_id'
+    ).all<{ assessment_id: number; c: number }>(),
     c.env.DB.prepare(
       'SELECT id, label, body, target_field, category, sort_order FROM comment_templates ORDER BY sort_order ASC, id ASC'
     ).all(),
     c.env.DB.prepare(
-      `SELECT sr.*, s.name as student_name, s.student_code, s.class_id, c.name as class_name
+      `SELECT sr.*, s.name as student_name, s.class_id, c.name as class_name
        FROM student_reports sr
        JOIN students s ON s.id = sr.student_id
        JOIN classes c ON c.id = s.class_id
        WHERE c.archived = 0
        ORDER BY sr.updated_at DESC, sr.id DESC`
     ).all(),
-    c.env.DB.prepare(
-      `SELECT
-         COUNT(*) as published_entries,
-         SUM(CASE WHEN fe.student_read_at IS NOT NULL THEN 1 ELSE 0 END) as read_entries
-       FROM feedback_entries fe
-       JOIN assessments a ON a.id = fe.assessment_id
-       WHERE a.published = 1
-         AND (fe.score IS NOT NULL OR fe.absent = 1 OR TRIM(fe.comment) != '' OR TRIM(fe.strengths) != '' OR TRIM(fe.next_steps) != '')`
-    ).first<{ published_entries: number; read_entries: number | null }>(),
   ]);
 
-  const activeStudents = students.filter((s: Record<string, unknown>) => s.active === 1).length;
-  const publishedAssessments = assessments.filter((a: Record<string, unknown>) => a.published === 1).length;
-  const draftAssessments = assessments.length - publishedAssessments;
-  const pubEntries = Number(readStats?.published_entries ?? 0);
-  const readEntries = Number(readStats?.read_entries ?? 0);
+  const qCountMap = new Map(questionCounts.map((q) => [q.assessment_id, q.c]));
+  const studentsByClass = new Map<number, typeof studentRows>();
+  for (const s of studentRows) {
+    const arr = studentsByClass.get(s.class_id) ?? [];
+    arr.push(s);
+    studentsByClass.set(s.class_id, arr);
+  }
+
+  const entriesByAssessment = new Map<number, typeof entryRows>();
+  for (const e of entryRows) {
+    const arr = entriesByAssessment.get(e.assessment_id) ?? [];
+    arr.push(e);
+    entriesByAssessment.set(e.assessment_id, arr);
+  }
+
+  // Compute per-assessment stats + collect student-level stats
+  const studentSumPcts = new Map<number, number[]>();
+  const studentFormPcts = new Map<number, number[]>();
+  const studentSumZ = new Map<number, number[]>();
+
+  const assessments = assessmentRows.map((a) => {
+    const aType = a.assessment_type === 'formative' ? 'formative' : 'summative';
+    const classStudentCount = (studentsByClass.get(a.class_id) ?? []).length;
+    const rows = entriesByAssessment.get(a.id) ?? [];
+    const gradedCount = rows.filter((r) => r.score !== null || r.absent === 1).length;
+    const pctValues = rows
+      .filter((r) => r.absent === 0 && r.score !== null && a.max_score > 0)
+      .map((r) => Math.round(((r.score as number) / a.max_score) * 1000) / 10);
+
+    const cohort = computeCohortStats(pctValues);
+
+    for (const r of rows) {
+      if (r.absent === 0 && r.score !== null && a.max_score > 0) {
+        const pct = Math.round((r.score / a.max_score) * 1000) / 10;
+        const standing = computeStudentStanding(pct, pctValues);
+        if (aType === 'summative') {
+          const list = studentSumPcts.get(r.student_id) ?? [];
+          list.push(pct);
+          studentSumPcts.set(r.student_id, list);
+          if (standing.zScore !== null) {
+            const zList = studentSumZ.get(r.student_id) ?? [];
+            zList.push(standing.zScore);
+            studentSumZ.set(r.student_id, zList);
+          }
+        } else {
+          const list = studentFormPcts.get(r.student_id) ?? [];
+          list.push(pct);
+          studentFormPcts.set(r.student_id, list);
+        }
+      }
+    }
+
+    return {
+      ...a,
+      assessment_type: aType,
+      total_students: classStudentCount,
+      graded_count: gradedCount,
+      question_count: qCountMap.get(a.id) ?? 0,
+      mean_pct: cohort.mean,
+      median_pct: cohort.median,
+      q1_pct: cohort.q1,
+      q3_pct: cohort.q3,
+      sd_pct: cohort.sd,
+    };
+  });
+
+  // Compute class-level summative cohort averages so each student gets Top 15% / Middle 70% / Bottom 15%
+  const classSummativeAvgsMap = new Map<number, number[]>();
+  const studentAvgMap = new Map<number, { sumAvg: number | null; formAvg: number | null; allAvg: number | null }>();
+
+  for (const s of studentRows) {
+    const sums = studentSumPcts.get(s.id) ?? [];
+    const forms = studentFormPcts.get(s.id) ?? [];
+    const all = [...sums, ...forms];
+    const sumAvg =
+      sums.length > 0 ? Math.round((sums.reduce((a, b) => a + b, 0) / sums.length) * 10) / 10 : null;
+    const formAvg =
+      forms.length > 0 ? Math.round((forms.reduce((a, b) => a + b, 0) / forms.length) * 10) / 10 : null;
+    const allAvg =
+      all.length > 0 ? Math.round((all.reduce((a, b) => a + b, 0) / all.length) * 10) / 10 : null;
+    studentAvgMap.set(s.id, { sumAvg, formAvg, allAvg });
+
+    if (sumAvg !== null) {
+      const arr = classSummativeAvgsMap.get(s.class_id) ?? [];
+      arr.push(sumAvg);
+      classSummativeAvgsMap.set(s.class_id, arr);
+    }
+  }
+
+  const students = studentRows.map((s) => {
+    const avgs = studentAvgMap.get(s.id)!;
+    const cohortAvgs = classSummativeAvgsMap.get(s.class_id) ?? [];
+    const standing = computeStudentStanding(avgs.sumAvg, cohortAvgs);
+    const zs = studentSumZ.get(s.id) ?? [];
+    const meanZ =
+      zs.length > 0 ? Math.round((zs.reduce((a, b) => a + b, 0) / zs.length) * 100) / 100 : null;
+
+    return {
+      ...s,
+      summative_count: (studentSumPcts.get(s.id) ?? []).length,
+      formative_count: (studentFormPcts.get(s.id) ?? []).length,
+      summative_avg: avgs.sumAvg,
+      formative_avg: avgs.formAvg,
+      overall_avg: avgs.allAvg,
+      percentile: standing.percentile,
+      cohort_band: standing.band,
+      mean_z_score: meanZ,
+    };
+  });
+
+  const classes = classRows.map((cls) => {
+    const clsStudents = studentsByClass.get(cls.id) ?? [];
+    const clsAssessments = assessments.filter((a) => a.class_id === cls.id);
+    const sumCount = clsAssessments.filter((a) => a.assessment_type === 'summative').length;
+    const formCount = clsAssessments.filter((a) => a.assessment_type === 'formative').length;
+    const cohortAvgs = classSummativeAvgsMap.get(cls.id) ?? [];
+    const clsStats = computeCohortStats(cohortAvgs);
+
+    return {
+      ...cls,
+      student_count: clsStudents.length,
+      assessment_count: clsAssessments.length,
+      summative_count: sumCount,
+      formative_count: formCount,
+      summative_mean: clsStats.mean,
+      summative_median: clsStats.median,
+    };
+  });
 
   return c.json({
     settings,
@@ -581,12 +607,189 @@ app.get('/api/teacher/overview', async (c) => {
     templates,
     reports,
     stats: {
-      activeStudents,
-      totalAssessments: assessments.length,
-      publishedAssessments,
-      draftAssessments,
-      publishedEntries: pubEntries,
-      readEntries,
+      totalClasses: classes.length,
+      totalStudents: students.length,
+      summativeAssessments: assessments.filter((a) => a.assessment_type === 'summative').length,
+      formativeAssessments: assessments.filter((a) => a.assessment_type === 'formative').length,
+      totalReports: reports.length,
+    },
+  });
+});
+
+// ---- Dedicated Class Detail Hub (Rankings + All Assessments) ----
+
+app.get('/api/teacher/classes/:id', async (c) => {
+  const session = await requireTeacher(c);
+  if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
+
+  const classId = Number(c.req.param('id'));
+  if (!Number.isInteger(classId)) return c.json({ error: 'Invalid class ID.' }, 400);
+
+  const classInfo = await c.env.DB.prepare(
+    'SELECT id, name, year_level, term, archived, created_at FROM classes WHERE id = ?'
+  )
+    .bind(classId)
+    .first<{
+      id: number;
+      name: string;
+      year_level: string;
+      term: string;
+      archived: number;
+      created_at: string;
+    }>();
+  if (!classInfo) return c.json({ error: 'Class not found.' }, 404);
+
+  const [{ results: studentRows }, { results: assessmentRows }, { results: entryRows }, { results: qCounts }] =
+    await Promise.all([
+      c.env.DB.prepare(
+        'SELECT id, name, pronouns, active, created_at FROM students WHERE class_id = ? AND active = 1 ORDER BY name ASC'
+      )
+        .bind(classId)
+        .all<{ id: number; name: string; pronouns: string; active: number; created_at: string }>(),
+      c.env.DB.prepare(
+        `SELECT id, class_id, title, assessment_type, category, assessment_date, term, max_score, topic_focus, description
+         FROM assessments
+         WHERE class_id = ?
+         ORDER BY assessment_date ASC, id ASC`
+      )
+        .bind(classId)
+        .all<{
+          id: number;
+          class_id: number;
+          title: string;
+          assessment_type: 'summative' | 'formative';
+          category: string;
+          assessment_date: string;
+          term: string;
+          max_score: number;
+          topic_focus: string;
+          description: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT fe.assessment_id, fe.student_id, fe.score, fe.absent
+         FROM feedback_entries fe
+         JOIN assessments a ON a.id = fe.assessment_id
+         WHERE a.class_id = ?`
+      )
+        .bind(classId)
+        .all<{ assessment_id: number; student_id: number; score: number | null; absent: number }>(),
+      c.env.DB.prepare(
+        `SELECT aq.assessment_id, COUNT(*) as c
+         FROM assessment_questions aq
+         JOIN assessments a ON a.id = aq.assessment_id
+         WHERE a.class_id = ?
+         GROUP BY aq.assessment_id`
+      )
+        .bind(classId)
+        .all<{ assessment_id: number; c: number }>(),
+    ]);
+
+  const qMap = new Map(qCounts.map((q) => [q.assessment_id, q.c]));
+  const entriesByAssessment = new Map<number, typeof entryRows>();
+  for (const e of entryRows) {
+    const arr = entriesByAssessment.get(e.assessment_id) ?? [];
+    arr.push(e);
+    entriesByAssessment.set(e.assessment_id, arr);
+  }
+
+  const cohortPctsByAssessment = new Map<number, number[]>();
+  const assessments = assessmentRows.map((a) => {
+    const aType = a.assessment_type === 'formative' ? 'formative' : 'summative';
+    const rows = entriesByAssessment.get(a.id) ?? [];
+    const pcts = rows
+      .filter((r) => r.absent === 0 && r.score !== null && a.max_score > 0)
+      .map((r) => Math.round(((r.score as number) / a.max_score) * 1000) / 10);
+    cohortPctsByAssessment.set(a.id, pcts);
+    const stats = computeCohortStats(pcts);
+
+    return {
+      ...a,
+      assessment_type: aType,
+      total_students: studentRows.length,
+      graded_count: rows.filter((r) => r.score !== null || r.absent === 1).length,
+      question_count: qMap.get(a.id) ?? 0,
+      mean_pct: stats.mean,
+      median_pct: stats.median,
+      q1_pct: stats.q1,
+      q3_pct: stats.q3,
+      sd_pct: stats.sd,
+    };
+  });
+
+  const entryLookup = new Map<string, { score: number | null; absent: number }>();
+  for (const e of entryRows) {
+    entryLookup.set(`${e.assessment_id}:${e.student_id}`, { score: e.score, absent: e.absent });
+  }
+
+  const rawStudents = studentRows.map((s) => {
+    const scores: Record<
+      number,
+      { score: number | null; pct: number | null; absent: boolean; zScore: number | null; band: CohortBand }
+    > = {};
+    const sumPcts: number[] = [];
+    const formPcts: number[] = [];
+    const allPcts: number[] = [];
+    const sumZs: number[] = [];
+    const formZs: number[] = [];
+    const allZs: number[] = [];
+
+    for (const a of assessments) {
+      const entry = entryLookup.get(`${a.id}:${s.id}`);
+      const absent = entry?.absent === 1;
+      const score = !absent && entry?.score !== null && entry?.score !== undefined ? entry.score : null;
+      const pct =
+        score !== null && a.max_score > 0 ? Math.round((score / a.max_score) * 1000) / 10 : null;
+      const standing = computeStudentStanding(pct, cohortPctsByAssessment.get(a.id) ?? []);
+      scores[a.id] = { score, pct, absent, zScore: standing.zScore, band: standing.band };
+
+      if (pct !== null) {
+        allPcts.push(pct);
+        if (a.assessment_type === 'summative') sumPcts.push(pct);
+        else formPcts.push(pct);
+      }
+      if (standing.zScore !== null) {
+        allZs.push(standing.zScore);
+        if (a.assessment_type === 'summative') sumZs.push(standing.zScore);
+        else formZs.push(standing.zScore);
+      }
+    }
+
+    const avg = (arr: number[]) =>
+      arr.length > 0 ? Math.round((arr.reduce((x, y) => x + y, 0) / arr.length) * 10) / 10 : null;
+    const avgZ = (arr: number[]) =>
+      arr.length > 0 ? Math.round((arr.reduce((x, y) => x + y, 0) / arr.length) * 100) / 100 : null;
+
+    return {
+      ...s,
+      scores,
+      summative_avg: avg(sumPcts),
+      formative_avg: avg(formPcts),
+      all_avg: avg(allPcts),
+      summative_z: avgZ(sumZs),
+      formative_z: avgZ(formZs),
+      all_z: avgZ(allZs),
+    };
+  });
+
+  const sumAvgs = rawStudents.map((s) => s.summative_avg).filter((v): v is number => v !== null);
+  const formAvgs = rawStudents.map((s) => s.formative_avg).filter((v): v is number => v !== null);
+  const allAvgs = rawStudents.map((s) => s.all_avg).filter((v): v is number => v !== null);
+
+  const students = rawStudents.map((s) => ({
+    ...s,
+    summative_standing: computeStudentStanding(s.summative_avg, sumAvgs),
+    formative_standing: computeStudentStanding(s.formative_avg, formAvgs),
+    all_standing: computeStudentStanding(s.all_avg, allAvgs),
+  }));
+
+  return c.json({
+    classInfo,
+    assessments,
+    students,
+    summaryStats: {
+      summative: computeCohortStats(sumAvgs),
+      formative: computeCohortStats(formAvgs),
+      all: computeCohortStats(allAvgs),
     },
   });
 });
@@ -600,13 +803,13 @@ app.post('/api/teacher/assessments', async (c) => {
   const body = await readJson<{
     classId: number;
     title: string;
+    assessmentType: 'summative' | 'formative';
     category: string;
     assessmentDate: string;
     term: string;
     maxScore: number;
     topicFocus: string;
     description: string;
-    published: boolean;
   }>(c);
 
   const title = String(body.title ?? '').trim();
@@ -624,18 +827,31 @@ app.post('/api/teacher/assessments', async (c) => {
   if (!cls) return c.json({ error: 'Class not found.' }, 404);
 
   const now = new Date().toISOString();
+  const assessmentType = body.assessmentType === 'formative' ? 'formative' : 'summative';
   const assessmentDate = (body.assessmentDate || now.slice(0, 10)).slice(0, 10);
   const category = String(body.category || 'Topic Test').trim() || 'Topic Test';
   const term = String(body.term || cls.term || 'Term 1, 2026').trim();
   const topicFocus = String(body.topicFocus || '').trim();
   const description = String(body.description || '').trim();
-  const published = body.published ? 1 : 0;
 
   const res = await c.env.DB.prepare(
-    `INSERT INTO assessments (class_id, title, category, assessment_date, term, max_score, topic_focus, description, published, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO assessments (
+       class_id, title, assessment_type, category, assessment_date, term, max_score, topic_focus, description, published, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
   )
-    .bind(classId, title, category, assessmentDate, term, maxScore, topicFocus, description, published, now, now)
+    .bind(
+      classId,
+      title,
+      assessmentType,
+      category,
+      assessmentDate,
+      term,
+      maxScore,
+      topicFocus,
+      description,
+      now,
+      now
+    )
     .run();
 
   return c.json({ ok: true, id: Number(res.meta.last_row_id) }, 201);
@@ -655,13 +871,13 @@ app.patch('/api/teacher/assessments/:id', async (c) => {
 
   const body = await readJson<{
     title: string;
+    assessmentType: 'summative' | 'formative';
     category: string;
     assessmentDate: string;
     term: string;
     maxScore: number;
     topicFocus: string;
     description: string;
-    published: boolean;
   }>(c);
 
   const title = body.title !== undefined ? String(body.title).trim() : String(existing.title);
@@ -672,23 +888,40 @@ app.patch('/api/teacher/assessments/:id', async (c) => {
     return c.json({ error: 'Max score must be between 1 and 1000.' }, 400);
   }
 
+  const assessmentType =
+    body.assessmentType !== undefined
+      ? body.assessmentType === 'formative'
+        ? 'formative'
+        : 'summative'
+      : String(existing.assessment_type || 'summative');
   const category = body.category !== undefined ? String(body.category).trim() : String(existing.category);
   const assessmentDate =
-    body.assessmentDate !== undefined ? String(body.assessmentDate).slice(0, 10) : String(existing.assessment_date);
+    body.assessmentDate !== undefined
+      ? String(body.assessmentDate).slice(0, 10)
+      : String(existing.assessment_date);
   const term = body.term !== undefined ? String(body.term).trim() : String(existing.term);
   const topicFocus =
     body.topicFocus !== undefined ? String(body.topicFocus).trim() : String(existing.topic_focus);
   const description =
     body.description !== undefined ? String(body.description).trim() : String(existing.description);
-  const published =
-    body.published !== undefined ? (body.published ? 1 : 0) : Number(existing.published);
 
   await c.env.DB.prepare(
     `UPDATE assessments
-     SET title = ?, category = ?, assessment_date = ?, term = ?, max_score = ?, topic_focus = ?, description = ?, published = ?, updated_at = ?
+     SET title = ?, assessment_type = ?, category = ?, assessment_date = ?, term = ?, max_score = ?, topic_focus = ?, description = ?, updated_at = ?
      WHERE id = ?`
   )
-    .bind(title, category, assessmentDate, term, maxScore, topicFocus, description, published, new Date().toISOString(), id)
+    .bind(
+      title,
+      assessmentType,
+      category,
+      assessmentDate,
+      term,
+      maxScore,
+      topicFocus,
+      description,
+      new Date().toISOString(),
+      id
+    )
     .run();
 
   return c.json({ ok: true });
@@ -702,6 +935,10 @@ app.delete('/api/teacher/assessments/:id', async (c) => {
   if (!Number.isInteger(id)) return c.json({ error: 'Invalid assessment ID.' }, 400);
 
   await c.env.DB.batch([
+    c.env.DB.prepare(
+      'DELETE FROM question_scores WHERE question_id IN (SELECT id FROM assessment_questions WHERE assessment_id = ?)'
+    ).bind(id),
+    c.env.DB.prepare('DELETE FROM assessment_questions WHERE assessment_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM feedback_entries WHERE assessment_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM assessments WHERE id = ?').bind(id),
   ]);
@@ -728,45 +965,69 @@ app.get('/api/teacher/assessments/:id', async (c) => {
       class_name: string;
       year_level: string;
       title: string;
+      assessment_type: 'summative' | 'formative';
       category: string;
       assessment_date: string;
       term: string;
       max_score: number;
       topic_focus: string;
       description: string;
-      published: number;
       created_at: string;
       updated_at: string;
     }>();
 
   if (!assessment) return c.json({ error: 'Assessment not found.' }, 404);
 
-  const { results: rows } = await c.env.DB.prepare(
-    `SELECT
-       s.id as student_id,
-       s.name as student_name,
-       s.student_code,
-       s.active as student_active,
-       fe.id as entry_id,
-       fe.score,
-       COALESCE(fe.absent, 0) as absent,
-       COALESCE(fe.mastery_level, '') as mastery_level,
-       COALESCE(fe.comment, '') as comment,
-       COALESCE(fe.strengths, '') as strengths,
-       COALESCE(fe.next_steps, '') as next_steps,
-       fe.student_read_at,
-       COALESCE(fe.student_reflection, '') as student_reflection,
-       fe.updated_at
-     FROM students s
-     LEFT JOIN feedback_entries fe
-       ON fe.student_id = s.id AND fe.assessment_id = ?
-     WHERE s.class_id = ? AND (s.active = 1 OR fe.id IS NOT NULL)
-     ORDER BY s.name ASC`
-  )
-    .bind(id, assessment.class_id)
-    .all();
+  const [{ results: entries }, { results: questions }, { results: questionScores }] =
+    await Promise.all([
+      c.env.DB.prepare(
+        `SELECT
+           s.id as student_id,
+           s.name as student_name,
+           s.active as student_active,
+           fe.id as entry_id,
+           fe.score,
+           COALESCE(fe.absent, 0) as absent,
+           COALESCE(fe.mastery_level, '') as mastery_level,
+           COALESCE(fe.comment, '') as comment,
+           COALESCE(fe.strengths, '') as strengths,
+           COALESCE(fe.next_steps, '') as next_steps,
+           fe.updated_at
+         FROM students s
+         LEFT JOIN feedback_entries fe
+           ON fe.student_id = s.id AND fe.assessment_id = ?
+         WHERE s.class_id = ? AND (s.active = 1 OR fe.id IS NOT NULL)
+         ORDER BY s.name ASC`
+      )
+        .bind(id, assessment.class_id)
+        .all(),
+      c.env.DB.prepare(
+        `SELECT id, assessment_id, label, max_marks, skill_tag, sort_order
+         FROM assessment_questions
+         WHERE assessment_id = ?
+         ORDER BY sort_order ASC, id ASC`
+      )
+        .bind(id)
+        .all(),
+      c.env.DB.prepare(
+        `SELECT qs.question_id, qs.student_id, qs.marks
+         FROM question_scores qs
+         JOIN assessment_questions aq ON aq.id = qs.question_id
+         WHERE aq.assessment_id = ?`
+      )
+        .bind(id)
+        .all(),
+    ]);
 
-  return c.json({ assessment, entries: rows });
+  return c.json({
+    assessment: {
+      ...assessment,
+      assessment_type: assessment.assessment_type === 'formative' ? 'formative' : 'summative',
+    },
+    entries,
+    questions,
+    questionScores,
+  });
 });
 
 app.put('/api/teacher/assessments/:id/entries/:studentId', async (c) => {
@@ -783,11 +1044,6 @@ app.put('/api/teacher/assessments/:id/entries/:studentId', async (c) => {
     .bind(assessmentId)
     .first<{ id: number; max_score: number }>();
   if (!assessment) return c.json({ error: 'Assessment not found.' }, 404);
-
-  const student = await c.env.DB.prepare('SELECT id FROM students WHERE id = ?')
-    .bind(studentId)
-    .first<{ id: number }>();
-  if (!student) return c.json({ error: 'Student not found.' }, 404);
 
   const body = await readJson<{
     score: number | null;
@@ -813,11 +1069,7 @@ app.put('/api/teacher/assessments/:id/entries/:studentId', async (c) => {
     ? String(body.masteryLevel ?? '')
     : '';
 
-  const comment = String(body.comment ?? '').trim();
-  const strengths = String(body.strengths ?? '').trim();
-  const nextSteps = String(body.nextSteps ?? '').trim();
   const now = new Date().toISOString();
-
   await c.env.DB.prepare(
     `INSERT INTO feedback_entries (
        assessment_id, student_id, score, absent, mastery_level, comment, strengths, next_steps, updated_at
@@ -831,7 +1083,17 @@ app.put('/api/teacher/assessments/:id/entries/:studentId', async (c) => {
        next_steps = excluded.next_steps,
        updated_at = excluded.updated_at`
   )
-    .bind(assessmentId, studentId, score, absent, masteryLevel, comment, strengths, nextSteps, now)
+    .bind(
+      assessmentId,
+      studentId,
+      score,
+      absent,
+      masteryLevel,
+      String(body.comment ?? '').trim(),
+      String(body.strengths ?? '').trim(),
+      String(body.nextSteps ?? '').trim(),
+      now
+    )
     .run();
 
   return c.json({ ok: true, updated_at: now });
@@ -850,12 +1112,7 @@ app.put('/api/teacher/assessments/:id/bulk-scores', async (c) => {
   if (!assessment) return c.json({ error: 'Assessment not found.' }, 404);
 
   const body = await readJson<{
-    updates: Array<{
-      studentId: number;
-      score: number | null;
-      absent: boolean;
-      masteryLevel?: string;
-    }>;
+    updates: Array<{ studentId: number; score: number | null; absent: boolean; masteryLevel?: string }>;
   }>(c);
 
   const updates = Array.isArray(body.updates) ? body.updates : [];
@@ -863,7 +1120,7 @@ app.put('/api/teacher/assessments/:id/bulk-scores', async (c) => {
 
   const now = new Date().toISOString();
   const allowedMastery = new Set(['', 'Exceeding', 'On Track', 'Developing', 'Needs Support']);
-  const statements: D1PreparedStatement[] = [];
+  const stmts: D1PreparedStatement[] = [];
 
   for (const item of updates) {
     if (!Number.isInteger(item.studentId)) continue;
@@ -882,7 +1139,7 @@ app.put('/api/teacher/assessments/:id/bulk-scores', async (c) => {
         : null;
 
     if (mastery !== null) {
-      statements.push(
+      stmts.push(
         c.env.DB.prepare(
           `INSERT INTO feedback_entries (assessment_id, student_id, score, absent, mastery_level, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)
@@ -894,7 +1151,7 @@ app.put('/api/teacher/assessments/:id/bulk-scores', async (c) => {
         ).bind(assessmentId, item.studentId, score, absent, mastery, now)
       );
     } else {
-      statements.push(
+      stmts.push(
         c.env.DB.prepare(
           `INSERT INTO feedback_entries (assessment_id, student_id, score, absent, updated_at)
            VALUES (?, ?, ?, ?, ?)
@@ -907,73 +1164,205 @@ app.put('/api/teacher/assessments/:id/bulk-scores', async (c) => {
     }
   }
 
-  if (statements.length > 0) {
-    await c.env.DB.batch(statements);
-  }
-  return c.json({ ok: true, count: statements.length });
+  if (stmts.length > 0) await c.env.DB.batch(stmts);
+  return c.json({ ok: true, count: stmts.length });
 });
 
-// ---- Students & Classes ----
+// ---- Optional Question & Skill Breakdown ----
 
-app.get('/api/teacher/students/:id', async (c) => {
+app.put('/api/teacher/assessments/:id/questions', async (c) => {
   const session = await requireTeacher(c);
   if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
 
-  const id = Number(c.req.param('id'));
-  if (!Number.isInteger(id)) return c.json({ error: 'Invalid student ID.' }, 400);
+  const assessmentId = Number(c.req.param('id'));
+  if (!Number.isInteger(assessmentId)) return c.json({ error: 'Invalid assessment ID.' }, 400);
 
-  const student = await getStudentById(c.env.DB, id);
-  if (!student) return c.json({ error: 'Student not found.' }, 404);
+  const existingAssessment = await c.env.DB.prepare('SELECT id FROM assessments WHERE id = ?')
+    .bind(assessmentId)
+    .first();
+  if (!existingAssessment) return c.json({ error: 'Assessment not found.' }, 404);
 
-  const [{ results: resultsRows }, { results: notesRows }, { results: reportRows }] =
-    await Promise.all([
-      c.env.DB.prepare(
-        `SELECT
-           fe.id as entry_id,
-           a.id as assessment_id,
-           a.title,
-           a.category,
-           a.assessment_date,
-           a.term,
-           a.max_score,
-           a.topic_focus,
-           a.published,
-           fe.score,
-           fe.absent,
-           fe.mastery_level,
-           fe.comment,
-           fe.strengths,
-           fe.next_steps,
-           fe.student_read_at,
-           fe.student_reflection,
-           fe.updated_at
-         FROM feedback_entries fe
-         JOIN assessments a ON a.id = fe.assessment_id
-         WHERE fe.student_id = ?
-         ORDER BY a.assessment_date DESC, a.id DESC`
-      )
-        .bind(id)
-        .all(),
-      c.env.DB.prepare(
-        `SELECT id, term, title, body, published, student_read_at, student_reflection, created_at, updated_at
-         FROM general_notes
-         WHERE student_id = ?
-         ORDER BY created_at DESC, id DESC`
-      )
-        .bind(id)
-        .all(),
-      c.env.DB.prepare(
-        `SELECT *
-         FROM student_reports
-         WHERE student_id = ?
-         ORDER BY updated_at DESC, id DESC`
-      )
-        .bind(id)
-        .all(),
-    ]);
+  const body = await readJson<{
+    questions: Array<{ id?: number; label: string; maxMarks: number; skillTag: string }>;
+    syncMaxScore: boolean;
+  }>(c);
 
-  return c.json({ student, results: resultsRows, notes: notesRows, reports: reportRows });
+  const incoming = Array.isArray(body.questions) ? body.questions : [];
+  for (const q of incoming) {
+    if (!String(q.label ?? '').trim()) {
+      return c.json({ error: 'Every question needs a label (e.g. Q1).' }, 400);
+    }
+    const m = Number(q.maxMarks);
+    if (!Number.isFinite(m) || m <= 0 || m > 500) {
+      return c.json({ error: `Invalid max marks for ${q.label}.` }, 400);
+    }
+  }
+
+  const { results: currentRows } = await c.env.DB.prepare(
+    'SELECT id FROM assessment_questions WHERE assessment_id = ?'
+  )
+    .bind(assessmentId)
+    .all<{ id: number }>();
+  const existingIds = new Set(currentRows.map((r) => r.id));
+  const keepIds = new Set<number>();
+
+  for (let i = 0; i < incoming.length; i++) {
+    const q = incoming[i];
+    const label = String(q.label).trim();
+    const maxMarks = Math.round(Number(q.maxMarks) * 100) / 100;
+    const skillTag = String(q.skillTag ?? '').trim();
+
+    if (q.id && existingIds.has(q.id)) {
+      keepIds.add(q.id);
+      await c.env.DB.prepare(
+        'UPDATE assessment_questions SET label = ?, max_marks = ?, skill_tag = ?, sort_order = ? WHERE id = ? AND assessment_id = ?'
+      )
+        .bind(label, maxMarks, skillTag, i + 1, q.id, assessmentId)
+        .run();
+    } else {
+      const inserted = await c.env.DB.prepare(
+        'INSERT INTO assessment_questions (assessment_id, label, max_marks, skill_tag, sort_order) VALUES (?, ?, ?, ?, ?)'
+      )
+        .bind(assessmentId, label, maxMarks, skillTag, i + 1)
+        .run();
+      keepIds.add(Number(inserted.meta.last_row_id));
+    }
+  }
+
+  // Delete removed questions & their scores
+  const toDelete = Array.from(existingIds).filter((oldId) => !keepIds.has(oldId));
+  if (toDelete.length > 0) {
+    const delStmts: D1PreparedStatement[] = [];
+    for (const delId of toDelete) {
+      delStmts.push(c.env.DB.prepare('DELETE FROM question_scores WHERE question_id = ?').bind(delId));
+      delStmts.push(c.env.DB.prepare('DELETE FROM assessment_questions WHERE id = ?').bind(delId));
+    }
+    await c.env.DB.batch(delStmts);
+  }
+
+  // Optionally sync assessment max_score to total question marks
+  if (body.syncMaxScore && incoming.length > 0) {
+    const totalMax =
+      Math.round(incoming.reduce((sum, q) => sum + Number(q.maxMarks), 0) * 100) / 100;
+    if (totalMax > 0) {
+      await c.env.DB.prepare('UPDATE assessments SET max_score = ?, updated_at = ? WHERE id = ?')
+        .bind(totalMax, new Date().toISOString(), assessmentId)
+        .run();
+    }
+  }
+
+  const { results: updatedQuestions } = await c.env.DB.prepare(
+    'SELECT id, assessment_id, label, max_marks, skill_tag, sort_order FROM assessment_questions WHERE assessment_id = ? ORDER BY sort_order ASC, id ASC'
+  )
+    .bind(assessmentId)
+    .all();
+
+  return c.json({ ok: true, questions: updatedQuestions });
 });
+
+app.put('/api/teacher/assessments/:id/question-scores', async (c) => {
+  const session = await requireTeacher(c);
+  if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
+
+  const assessmentId = Number(c.req.param('id'));
+  if (!Number.isInteger(assessmentId)) return c.json({ error: 'Invalid assessment ID.' }, 400);
+
+  const { results: questionRows } = await c.env.DB.prepare(
+    'SELECT id, max_marks FROM assessment_questions WHERE assessment_id = ?'
+  )
+    .bind(assessmentId)
+    .all<{ id: number; max_marks: number }>();
+
+  const questionMap = new Map(questionRows.map((q) => [q.id, q.max_marks]));
+  if (questionMap.size === 0) {
+    return c.json({ error: 'Add questions before saving question scores.' }, 400);
+  }
+
+  const body = await readJson<{
+    scores: Array<{ questionId: number; studentId: number; marks: number | null }>;
+    autoSumTotals: boolean;
+  }>(c);
+
+  const scores = Array.isArray(body.scores) ? body.scores : [];
+  const autoSumTotals = body.autoSumTotals !== false;
+  const now = new Date().toISOString();
+  const stmts: D1PreparedStatement[] = [];
+  const touchedStudents = new Set<number>();
+
+  for (const item of scores) {
+    if (!Number.isInteger(item.questionId) || !Number.isInteger(item.studentId)) continue;
+    const maxMarks = questionMap.get(item.questionId);
+    if (maxMarks === undefined) continue;
+
+    touchedStudents.add(item.studentId);
+    if (item.marks === null || item.marks === undefined) {
+      stmts.push(
+        c.env.DB.prepare('DELETE FROM question_scores WHERE question_id = ? AND student_id = ?').bind(
+          item.questionId,
+          item.studentId
+        )
+      );
+    } else {
+      const parsed = Number(item.marks);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > maxMarks * 1.5) {
+        return c.json({ error: `Invalid question mark (${item.marks}).` }, 400);
+      }
+      const rounded = Math.round(parsed * 100) / 100;
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO question_scores (question_id, student_id, marks, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(question_id, student_id) DO UPDATE SET
+             marks = excluded.marks,
+             updated_at = excluded.updated_at`
+        ).bind(item.questionId, item.studentId, rounded, now)
+      );
+    }
+  }
+
+  if (stmts.length > 0) {
+    await c.env.DB.batch(stmts);
+  }
+
+  // Auto-sum logged question marks into each touched student's total score (still manually overridable later!)
+  if (autoSumTotals && touchedStudents.size > 0) {
+    const { results: sums } = await c.env.DB.prepare(
+      `SELECT qs.student_id, SUM(qs.marks) as total_marks, COUNT(qs.marks) as answered_count
+       FROM question_scores qs
+       JOIN assessment_questions aq ON aq.id = qs.question_id
+       WHERE aq.assessment_id = ? AND qs.marks IS NOT NULL
+       GROUP BY qs.student_id`
+    )
+      .bind(assessmentId)
+      .all<{ student_id: number; total_marks: number; answered_count: number }>();
+
+    const sumMap = new Map(sums.map((r) => [r.student_id, Math.round(r.total_marks * 100) / 100]));
+    const totalStmts: D1PreparedStatement[] = [];
+
+    for (const studentId of touchedStudents) {
+      if (sumMap.has(studentId)) {
+        const total = sumMap.get(studentId)!;
+        totalStmts.push(
+          c.env.DB.prepare(
+            `INSERT INTO feedback_entries (assessment_id, student_id, score, absent, updated_at)
+             VALUES (?, ?, ?, 0, ?)
+             ON CONFLICT(assessment_id, student_id) DO UPDATE SET
+               score = excluded.score,
+               absent = 0,
+               updated_at = excluded.updated_at`
+          ).bind(assessmentId, studentId, total, now)
+        );
+      }
+    }
+    if (totalStmts.length > 0) {
+      await c.env.DB.batch(totalStmts);
+    }
+  }
+
+  return c.json({ ok: true });
+});
+
+// ---- Classes & Students (Name-only, no Student IDs or PINs needed) ----
 
 app.post('/api/teacher/classes', async (c) => {
   const session = await requireTeacher(c);
@@ -1008,7 +1397,6 @@ app.patch('/api/teacher/classes/:id', async (c) => {
   if (!existing) return c.json({ error: 'Class not found.' }, 404);
 
   const body = await readJson<{ name: string; yearLevel: string; term: string; archived: boolean }>(c);
-
   const name = body.name !== undefined ? String(body.name).trim() : String(existing.name);
   if (!name) return c.json({ error: 'Class name cannot be empty.' }, 400);
   const yearLevel = body.yearLevel !== undefined ? String(body.yearLevel).trim() : String(existing.year_level);
@@ -1022,107 +1410,182 @@ app.patch('/api/teacher/classes/:id', async (c) => {
   return c.json({ ok: true });
 });
 
+app.delete('/api/teacher/classes/:id', async (c) => {
+  const session = await requireTeacher(c);
+  if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
+
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id)) return c.json({ error: 'Invalid class ID.' }, 400);
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      'DELETE FROM question_scores WHERE question_id IN (SELECT aq.id FROM assessment_questions aq JOIN assessments a ON a.id = aq.assessment_id WHERE a.class_id = ?)'
+    ).bind(id),
+    c.env.DB.prepare(
+      'DELETE FROM assessment_questions WHERE assessment_id IN (SELECT id FROM assessments WHERE class_id = ?)'
+    ).bind(id),
+    c.env.DB.prepare(
+      'DELETE FROM feedback_entries WHERE assessment_id IN (SELECT id FROM assessments WHERE class_id = ?)'
+    ).bind(id),
+    c.env.DB.prepare('DELETE FROM assessments WHERE class_id = ?').bind(id),
+    c.env.DB.prepare(
+      'DELETE FROM student_reports WHERE student_id IN (SELECT id FROM students WHERE class_id = ?)'
+    ).bind(id),
+    c.env.DB.prepare(
+      'DELETE FROM general_notes WHERE student_id IN (SELECT id FROM students WHERE class_id = ?)'
+    ).bind(id),
+    c.env.DB.prepare('DELETE FROM students WHERE class_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM classes WHERE id = ?').bind(id),
+  ]);
+
+  return c.json({ ok: true });
+});
+
+app.get('/api/teacher/students/:id', async (c) => {
+  const session = await requireTeacher(c);
+  if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
+
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id)) return c.json({ error: 'Invalid student ID.' }, 400);
+
+  const built = await buildStudentReportContext(c.env.DB, id, {});
+  if (!built) return c.json({ error: 'Student not found.' }, 404);
+
+  const [{ results: resultsRows }, { results: notesRows }, { results: reportRows }] =
+    await Promise.all([
+      c.env.DB.prepare(
+        `SELECT
+           fe.id as entry_id,
+           a.id as assessment_id,
+           a.title,
+           a.assessment_type,
+           a.category,
+           a.assessment_date,
+           a.term,
+           a.max_score,
+           a.topic_focus,
+           fe.score,
+           fe.absent,
+           fe.mastery_level,
+           fe.comment,
+           fe.strengths,
+           fe.next_steps,
+           fe.updated_at
+         FROM feedback_entries fe
+         JOIN assessments a ON a.id = fe.assessment_id
+         WHERE fe.student_id = ?
+         ORDER BY a.assessment_date DESC, a.id DESC`
+      )
+        .bind(id)
+        .all<{
+          entry_id: number;
+          assessment_id: number;
+          title: string;
+          assessment_type: 'summative' | 'formative';
+          category: string;
+          assessment_date: string;
+          term: string;
+          max_score: number;
+          topic_focus: string;
+          score: number | null;
+          absent: number;
+          mastery_level: string;
+          comment: string;
+          strengths: string;
+          next_steps: string;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        'SELECT id, term, title, body, created_at, updated_at FROM general_notes WHERE student_id = ? ORDER BY created_at DESC, id DESC'
+      )
+        .bind(id)
+        .all(),
+      c.env.DB.prepare('SELECT * FROM student_reports WHERE student_id = ? ORDER BY updated_at DESC, id DESC')
+        .bind(id)
+        .all(),
+    ]);
+
+  const standingMap = new Map(
+    built.context.assessments.map((a) => [a.title + a.date, { band: a.band, zScore: a.zScore }])
+  );
+
+  const enrichedResults = resultsRows.map((r) => {
+    const extra = standingMap.get(r.title + r.assessment_date);
+    return {
+      ...r,
+      assessment_type: r.assessment_type === 'formative' ? 'formative' : 'summative',
+      band: extra?.band ?? '',
+      z_score: extra?.zScore ?? null,
+    };
+  });
+
+  return c.json({
+    student: built.student,
+    summary: {
+      summativeAvgPct: built.context.summativeAvgPct,
+      formativeAvgPct: built.context.formativeAvgPct,
+      meanZScore: built.context.meanZScore,
+      cohortStanding: built.context.cohortStanding,
+    },
+    skillProfile: built.context.skillProfile,
+    results: enrichedResults,
+    notes: notesRows,
+    reports: reportRows,
+  });
+});
+
 app.post('/api/teacher/students', async (c) => {
   const session = await requireTeacher(c);
   if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
 
-  const body = await readJson<{ classId: number; name: string; studentCode: string; pin: string }>(c);
-
+  const body = await readJson<{ classId: number; name: string; pronouns: string }>(c);
   const classId = Number(body.classId);
-  const name = String(body.name ?? '').trim();
+  const name = normalizeStudentName(String(body.name ?? ''));
+  const pronouns = String(body.pronouns ?? '').trim();
+
   if (!Number.isInteger(classId)) return c.json({ error: 'Select a valid class.' }, 400);
   if (!name) return c.json({ error: 'Student name is required.' }, 400);
 
-  const cls = await c.env.DB.prepare('SELECT id, name FROM classes WHERE id = ?')
-    .bind(classId)
-    .first<{ id: number; name: string }>();
+  const cls = await c.env.DB.prepare('SELECT id FROM classes WHERE id = ?').bind(classId).first();
   if (!cls) return c.json({ error: 'Class not found.' }, 404);
 
-  const code = body.studentCode?.trim()
-    ? body.studentCode.trim().toUpperCase()
-    : await generateStudentCode(c.env.DB, cls.name);
-
-  const dup = await c.env.DB.prepare('SELECT id FROM students WHERE UPPER(student_code) = ?')
-    .bind(code)
-    .first();
-  if (dup) return c.json({ error: `Student code "${code}" is already in use.` }, 409);
-
-  const rawPin = body.pin?.trim() ? body.pin.trim() : generatePin();
-  const pinErr = validatePin(rawPin);
-  if (pinErr) return c.json({ error: pinErr }, 400);
-
-  const pinHash = await hashSecret(rawPin);
+  const internalCode = generateInternalStudentCode();
   const res = await c.env.DB.prepare(
-    'INSERT INTO students (class_id, student_code, name, pin_hash, active, created_at) VALUES (?, ?, ?, ?, 1, ?)'
+    'INSERT INTO students (class_id, student_code, name, pronouns, pin_hash, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)'
   )
-    .bind(classId, code, name, pinHash, new Date().toISOString())
+    .bind(classId, internalCode, name, pronouns, 'disabled', new Date().toISOString())
     .run();
 
-  return c.json(
-    {
-      ok: true,
-      student: {
-        id: Number(res.meta.last_row_id),
-        name,
-        student_code: code,
-        pin: rawPin,
-      },
-    },
-    201
-  );
+  return c.json({ ok: true, id: Number(res.meta.last_row_id), name }, 201);
 });
 
 app.post('/api/teacher/students/bulk', async (c) => {
   const session = await requireTeacher(c);
   if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
 
-  const body = await readJson<{
-    classId: number;
-    rows: Array<{ name: string; studentCode?: string; pin?: string }>;
-  }>(c);
-
+  const body = await readJson<{ classId: number; names: string[] }>(c);
   const classId = Number(body.classId);
   if (!Number.isInteger(classId)) return c.json({ error: 'Select a valid class.' }, 400);
 
-  const cls = await c.env.DB.prepare('SELECT id, name FROM classes WHERE id = ?')
-    .bind(classId)
-    .first<{ id: number; name: string }>();
+  const cls = await c.env.DB.prepare('SELECT id FROM classes WHERE id = ?').bind(classId).first();
   if (!cls) return c.json({ error: 'Class not found.' }, 404);
 
-  const rows = Array.isArray(body.rows) ? body.rows.slice(0, 60) : [];
-  if (rows.length === 0) return c.json({ error: 'Add at least one student.' }, 400);
+  const names = (Array.isArray(body.names) ? body.names : [])
+    .map((n) => normalizeStudentName(String(n ?? '')))
+    .filter(Boolean)
+    .slice(0, 80);
 
-  const created: Array<{ name: string; student_code: string; pin: string }> = [];
-  const skipped: string[] = [];
+  if (names.length === 0) return c.json({ error: 'Paste at least one student name.' }, 400);
+
   const now = new Date().toISOString();
+  const stmts = names.map((name) =>
+    c.env.DB.prepare(
+      'INSERT INTO students (class_id, student_code, name, pronouns, pin_hash, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)'
+    ).bind(classId, generateInternalStudentCode(), name, '', 'disabled', now)
+  );
+  await c.env.DB.batch(stmts);
 
-  for (const r of rows) {
-    const name = String(r.name ?? '').trim();
-    if (!name) continue;
-    const code = r.studentCode?.trim()
-      ? r.studentCode.trim().toUpperCase()
-      : await generateStudentCode(c.env.DB, cls.name);
-
-    const dup = await c.env.DB.prepare('SELECT id FROM students WHERE UPPER(student_code) = ?')
-      .bind(code)
-      .first();
-    if (dup) {
-      skipped.push(`${name} (${code} already exists)`);
-      continue;
-    }
-
-    const pin = r.pin?.trim() && !validatePin(r.pin.trim()) ? r.pin.trim() : generatePin();
-    const pinHash = await hashSecret(pin);
-    await c.env.DB.prepare(
-      'INSERT INTO students (class_id, student_code, name, pin_hash, active, created_at) VALUES (?, ?, ?, ?, 1, ?)'
-    )
-      .bind(classId, code, name, pinHash, now)
-      .run();
-
-    created.push({ name, student_code: code, pin });
-  }
-
-  return c.json({ ok: true, created, skipped }, 201);
+  return c.json({ ok: true, count: names.length }, 201);
 });
 
 app.patch('/api/teacher/students/:id', async (c) => {
@@ -1137,69 +1600,19 @@ app.patch('/api/teacher/students/:id', async (c) => {
     .first<Record<string, unknown>>();
   if (!existing) return c.json({ error: 'Student not found.' }, 404);
 
-  const body = await readJson<{
-    name: string;
-    classId: number;
-    studentCode: string;
-    pronouns: string;
-    active: boolean;
-  }>(c);
-
-  const name = body.name !== undefined ? String(body.name).trim() : String(existing.name);
+  const body = await readJson<{ name: string; classId: number; pronouns: string; active: boolean }>(c);
+  const name = body.name !== undefined ? normalizeStudentName(String(body.name)) : String(existing.name);
   if (!name) return c.json({ error: 'Student name cannot be empty.' }, 400);
 
   const classId = body.classId !== undefined ? Number(body.classId) : Number(existing.class_id);
-  const studentCode =
-    body.studentCode !== undefined
-      ? String(body.studentCode).trim().toUpperCase()
-      : String(existing.student_code);
-  const pronouns =
-    body.pronouns !== undefined ? String(body.pronouns).trim() : String(existing.pronouns ?? '');
+  const pronouns = body.pronouns !== undefined ? String(body.pronouns).trim() : String(existing.pronouns ?? '');
   const active = body.active !== undefined ? (body.active ? 1 : 0) : Number(existing.active);
 
-  if (studentCode !== String(existing.student_code)) {
-    const dup = await c.env.DB.prepare(
-      'SELECT id FROM students WHERE UPPER(student_code) = ? AND id != ?'
-    )
-      .bind(studentCode, id)
-      .first();
-    if (dup) return c.json({ error: `Student code "${studentCode}" is already in use.` }, 409);
-  }
+  await c.env.DB.prepare('UPDATE students SET name = ?, class_id = ?, pronouns = ?, active = ? WHERE id = ?')
+    .bind(name, classId, pronouns, active, id)
+    .run();
 
-  const stmts: D1PreparedStatement[] = [
-    c.env.DB.prepare(
-      'UPDATE students SET name = ?, class_id = ?, student_code = ?, pronouns = ?, active = ? WHERE id = ?'
-    ).bind(name, classId, studentCode, pronouns, active, id),
-  ];
-  if (active === 0) {
-    stmts.push(c.env.DB.prepare('DELETE FROM sessions WHERE student_id = ?').bind(id));
-  }
-  await c.env.DB.batch(stmts);
   return c.json({ ok: true });
-});
-
-app.post('/api/teacher/students/:id/reset-pin', async (c) => {
-  const session = await requireTeacher(c);
-  if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
-
-  const id = Number(c.req.param('id'));
-  if (!Number.isInteger(id)) return c.json({ error: 'Invalid student ID.' }, 400);
-
-  const body = await readJson<{ pin: string }>(c);
-  const newPin = body.pin?.trim() ? body.pin.trim() : generatePin();
-  const pinErr = validatePin(newPin);
-  if (pinErr) return c.json({ error: pinErr }, 400);
-
-  const existing = await c.env.DB.prepare('SELECT id FROM students WHERE id = ?').bind(id).first();
-  if (!existing) return c.json({ error: 'Student not found.' }, 404);
-
-  const hash = await hashSecret(newPin);
-  await c.env.DB.batch([
-    c.env.DB.prepare('UPDATE students SET pin_hash = ? WHERE id = ?').bind(hash, id),
-    c.env.DB.prepare('DELETE FROM sessions WHERE student_id = ?').bind(id),
-  ]);
-
-  return c.json({ ok: true, pin: newPin });
 });
 
 app.delete('/api/teacher/students/:id', async (c) => {
@@ -1210,7 +1623,7 @@ app.delete('/api/teacher/students/:id', async (c) => {
   if (!Number.isInteger(id)) return c.json({ error: 'Invalid student ID.' }, 400);
 
   await c.env.DB.batch([
-    c.env.DB.prepare('DELETE FROM sessions WHERE student_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM question_scores WHERE student_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM feedback_entries WHERE student_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM general_notes WHERE student_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM student_reports WHERE student_id = ?').bind(id),
@@ -1228,56 +1641,21 @@ app.post('/api/teacher/students/:id/notes', async (c) => {
   const studentId = Number(c.req.param('id'));
   if (!Number.isInteger(studentId)) return c.json({ error: 'Invalid student ID.' }, 400);
 
-  const body = await readJson<{ title: string; body: string; term: string; published: boolean }>(c);
-
+  const body = await readJson<{ title: string; body: string; term: string }>(c);
   const title = String(body.title ?? '').trim();
   const noteBody = String(body.body ?? '').trim();
-  if (!title || !noteBody) {
-    return c.json({ error: 'Both title and message are required.' }, 400);
-  }
+  if (!title || !noteBody) return c.json({ error: 'Title and note text are required.' }, 400);
 
   const term = String(body.term ?? (await getSetting(c.env.DB, 'current_term', 'Term 1, 2026'))).trim();
-  const published = body.published === false ? 0 : 1;
   const now = new Date().toISOString();
 
   const res = await c.env.DB.prepare(
-    `INSERT INTO general_notes (student_id, term, title, body, published, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
+    'INSERT INTO general_notes (student_id, term, title, body, published, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)'
   )
-    .bind(studentId, term, title, noteBody, published, now, now)
+    .bind(studentId, term, title, noteBody, now, now)
     .run();
 
   return c.json({ ok: true, id: Number(res.meta.last_row_id) }, 201);
-});
-
-app.patch('/api/teacher/notes/:noteId', async (c) => {
-  const session = await requireTeacher(c);
-  if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
-
-  const noteId = Number(c.req.param('noteId'));
-  if (!Number.isInteger(noteId)) return c.json({ error: 'Invalid note ID.' }, 400);
-
-  const existing = await c.env.DB.prepare('SELECT * FROM general_notes WHERE id = ?')
-    .bind(noteId)
-    .first<Record<string, unknown>>();
-  if (!existing) return c.json({ error: 'Note not found.' }, 404);
-
-  const body = await readJson<{ title: string; body: string; term: string; published: boolean }>(c);
-
-  const title = body.title !== undefined ? String(body.title).trim() : String(existing.title);
-  const noteBody = body.body !== undefined ? String(body.body).trim() : String(existing.body);
-  const term = body.term !== undefined ? String(body.term).trim() : String(existing.term);
-  const published = body.published !== undefined ? (body.published ? 1 : 0) : Number(existing.published);
-
-  if (!title || !noteBody) return c.json({ error: 'Title and message cannot be empty.' }, 400);
-
-  await c.env.DB.prepare(
-    'UPDATE general_notes SET title = ?, body = ?, term = ?, published = ?, updated_at = ? WHERE id = ?'
-  )
-    .bind(title, noteBody, term, published, new Date().toISOString(), noteId)
-    .run();
-
-  return c.json({ ok: true });
 });
 
 app.delete('/api/teacher/notes/:noteId', async (c) => {
@@ -1298,14 +1676,12 @@ app.post('/api/teacher/templates', async (c) => {
   if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
 
   const body = await readJson<{ label: string; body: string; targetField: string; category: string }>(c);
-
   const label = String(body.label ?? '').trim();
   const text = String(body.body ?? '').trim();
   const targetField = ['comment', 'strengths', 'next_steps'].includes(String(body.targetField))
     ? String(body.targetField)
     : 'comment';
   const category = String(body.category ?? 'General').trim() || 'General';
-
   if (!label || !text) return c.json({ error: 'Label and comment text are required.' }, 400);
 
   const maxSort = await c.env.DB.prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM comment_templates').first<{
@@ -1334,7 +1710,6 @@ app.patch('/api/teacher/templates/:id', async (c) => {
   if (!existing) return c.json({ error: 'Template not found.' }, 404);
 
   const body = await readJson<{ label: string; body: string; targetField: string; category: string }>(c);
-
   const label = body.label !== undefined ? String(body.label).trim() : String(existing.label);
   const text = body.body !== undefined ? String(body.body).trim() : String(existing.body);
   const targetField =
@@ -1342,7 +1717,6 @@ app.patch('/api/teacher/templates/:id', async (c) => {
       ? body.targetField
       : String(existing.target_field);
   const category = body.category !== undefined ? String(body.category).trim() : String(existing.category);
-
   if (!label || !text) return c.json({ error: 'Label and text cannot be empty.' }, 400);
 
   await c.env.DB.prepare(
@@ -1365,26 +1739,27 @@ app.delete('/api/teacher/templates/:id', async (c) => {
   return c.json({ ok: true });
 });
 
-// ---- Gemini AI & Student Reports ----
+// ---- 3-Engine AI & Reports ----
 
 app.post('/api/teacher/ai/config', async (c) => {
   const session = await requireTeacher(c);
   if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
 
-  const body = await readJson<{ apiKey: string; clearKey: boolean; model: string }>(c);
+  const body = await readJson<{ provider: AiProvider; apiKey: string; clearKey: boolean; model: string }>(c);
 
+  if (body.provider === 'cloudflare' || body.provider === 'gemini') {
+    await setSetting(c.env.DB, 'ai_provider', normalizeProvider(body.provider));
+  }
   if (body.clearKey) {
     await c.env.DB.prepare("DELETE FROM settings WHERE key = 'gemini_api_key'").run();
   } else if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
     await setSetting(c.env.DB, 'gemini_api_key', body.apiKey.trim());
   }
-
   if (typeof body.model === 'string' && body.model.trim()) {
-    const model = normalizeModel(body.model.trim());
     if (!(ALLOWED_GEMINI_MODELS as readonly string[]).includes(body.model.trim())) {
       return c.json({ error: 'Unsupported Gemini model selected.' }, 400);
     }
-    await setSetting(c.env.DB, 'gemini_model', model);
+    await setSetting(c.env.DB, 'gemini_model', normalizeModel(body.model.trim()));
   }
 
   return c.json({ ok: true, ai: await getAiStatus(c.env) });
@@ -1394,23 +1769,23 @@ app.post('/api/teacher/ai/test', async (c) => {
   const session = await requireTeacher(c);
   if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
 
-  const body = await readJson<{ apiKey: string; model: string }>(c);
+  const body = await readJson<{ provider: AiProvider; apiKey: string; model: string }>(c);
   try {
-    const result = await testGeminiConnection(
-      c.env,
-      typeof body.apiKey === 'string' ? body.apiKey : undefined,
-      typeof body.model === 'string' ? body.model : undefined
-    );
+    const result = await testAiConnection(c.env, {
+      provider: body.provider,
+      apiKey: body.apiKey,
+      model: body.model,
+    });
     return c.json({ ok: true, ...result });
   } catch (err) {
     return c.json(
-      { error: err instanceof Error ? err.message : 'Gemini connection test failed.' },
+      { error: err instanceof Error ? err.message : 'AI connection test failed.' },
       400
     );
   }
 });
 
-app.post('/api/teacher/ai/generate-report', async (c) => {
+app.post('/api/teacher/ai/build-report-prompt', async (c) => {
   const session = await requireTeacher(c);
   if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
 
@@ -1424,122 +1799,61 @@ app.post('/api/teacher/ai/generate-report', async (c) => {
     homeworkRating: string;
     participationRating: string;
     teacherNotes: string;
+    reportTemplate: string;
   }>(c);
 
   const studentId = Number(body.studentId);
-  if (!Number.isInteger(studentId)) {
-    return c.json({ error: 'Select a student first.' }, 400);
-  }
+  if (!Number.isInteger(studentId)) return c.json({ error: 'Select a student first.' }, 400);
 
-  const student = await getStudentById(c.env.DB, studentId);
-  if (!student) return c.json({ error: 'Student not found.' }, 404);
+  const built = await buildStudentReportContext(c.env.DB, studentId, body);
+  if (!built) return c.json({ error: 'Student not found.' }, 404);
 
-  const settings = await getPublicSettings(c.env.DB);
-  const term = String(body.term ?? settings.currentTerm).trim() || settings.currentTerm;
-  const pronouns = String(body.pronouns ?? student.pronouns ?? '').trim();
-
-  // Persist pronouns preference for this student if changed
-  if (body.pronouns !== undefined && pronouns !== (student.pronouns ?? '')) {
+  if (body.pronouns !== undefined && built.context.pronouns !== (built.student.pronouns ?? '')) {
     await c.env.DB.prepare('UPDATE students SET pronouns = ? WHERE id = ?')
-      .bind(pronouns, studentId)
+      .bind(built.context.pronouns, studentId)
       .run();
   }
 
-  const [{ results: assessmentRows }, { results: noteRows }] = await Promise.all([
-    c.env.DB.prepare(
-      `SELECT
-         a.title, a.category, a.assessment_date, a.term, a.max_score, a.topic_focus,
-         fe.score, fe.absent, fe.mastery_level, fe.comment, fe.strengths, fe.next_steps, fe.student_reflection
-       FROM feedback_entries fe
-       JOIN assessments a ON a.id = fe.assessment_id
-       WHERE fe.student_id = ?
-       ORDER BY a.assessment_date ASC, a.id ASC`
-    )
-      .bind(studentId)
-      .all<{
-        title: string;
-        category: string;
-        assessment_date: string;
-        term: string;
-        max_score: number;
-        topic_focus: string;
-        score: number | null;
-        absent: number;
-        mastery_level: string;
-        comment: string;
-        strengths: string;
-        next_steps: string;
-        student_reflection: string;
-      }>(),
-    c.env.DB.prepare(
-      `SELECT title, body, created_at FROM general_notes WHERE student_id = ? ORDER BY created_at ASC`
-    )
-      .bind(studentId)
-      .all<{ title: string; body: string; created_at: string }>(),
-  ]);
+  const { webPrompt } = buildReportPrompts(built.context);
+  return c.json({ ok: true, prompt: webPrompt });
+});
 
-  const assessments = assessmentRows.map((r) => {
-    const pct =
-      !r.absent && r.score !== null && r.max_score > 0
-        ? Math.round((r.score / r.max_score) * 1000) / 10
-        : null;
-    return {
-      title: r.title,
-      category: r.category,
-      date: r.assessment_date,
-      topicFocus: r.topic_focus || '',
-      score: r.score,
-      maxScore: r.max_score,
-      percentage: pct,
-      absent: r.absent === 1,
-      masteryLevel: r.mastery_level || '',
-      comment: r.comment || '',
-      strengths: r.strengths || '',
-      nextSteps: r.next_steps || '',
-      studentReflection: r.student_reflection || '',
-    };
-  });
+app.post('/api/teacher/ai/generate-report', async (c) => {
+  const session = await requireTeacher(c);
+  if (!session) return c.json({ error: 'Teacher authentication required.' }, 401);
 
-  const numericPcts = assessments
-    .map((a) => a.percentage)
-    .filter((p): p is number => p !== null);
-  const averagePct =
-    numericPcts.length > 0
-      ? Math.round((numericPcts.reduce((acc, p) => acc + p, 0) / numericPcts.length) * 10) / 10
-      : null;
+  const body = await readJson<{
+    studentId: number;
+    provider: AiProvider;
+    term: string;
+    pronouns: string;
+    tone: 'formal' | 'encouraging' | 'concise';
+    length: 'short' | 'standard' | 'detailed';
+    effortRating: string;
+    homeworkRating: string;
+    participationRating: string;
+    teacherNotes: string;
+    reportTemplate: string;
+  }>(c);
 
-  const tone =
-    body.tone === 'encouraging' || body.tone === 'concise' ? body.tone : 'formal';
-  const length =
-    body.length === 'short' || body.length === 'detailed' ? body.length : 'standard';
+  const studentId = Number(body.studentId);
+  if (!Number.isInteger(studentId)) return c.json({ error: 'Select a student first.' }, 400);
+
+  const built = await buildStudentReportContext(c.env.DB, studentId, body);
+  if (!built) return c.json({ error: 'Student not found.' }, 404);
+
+  if (body.pronouns !== undefined && built.context.pronouns !== (built.student.pronouns ?? '')) {
+    await c.env.DB.prepare('UPDATE students SET pronouns = ? WHERE id = ?')
+      .bind(built.context.pronouns, studentId)
+      .run();
+  }
 
   try {
-    const draft = await generateStudentReportWithGemini(c.env, {
-      schoolName: settings.teacherName || 'Scotch College Mathematics',
-      studentName: student.name,
-      className: student.class_name,
-      yearLevel: student.year_level,
-      term,
-      pronouns,
-      tone,
-      length,
-      effortRating: String(body.effortRating ?? '').trim(),
-      homeworkRating: String(body.homeworkRating ?? '').trim(),
-      participationRating: String(body.participationRating ?? '').trim(),
-      teacherNotes: String(body.teacherNotes ?? '').trim(),
-      averagePct,
-      assessments,
-      generalNotes: noteRows.map((n) => ({
-        title: n.title,
-        body: n.body,
-        date: n.created_at.slice(0, 10),
-      })),
-    });
-
+    const draft = await generateStudentReport(c.env, built.context, body.provider);
     return c.json({ ok: true, draft });
   } catch (err) {
     return c.json(
-      { error: err instanceof Error ? err.message : 'Failed to generate report with Gemini.' },
+      { error: err instanceof Error ? err.message : 'Report generation failed.' },
       500
     );
   }
@@ -1564,37 +1878,42 @@ app.post('/api/teacher/ai/draft-entry-feedback', async (c) => {
     return c.json({ error: 'Invalid assessment or student ID.' }, 400);
   }
 
-  const [settings, student, assessment, { results: prevRows }] = await Promise.all([
+  const [settings, student, assessment, { results: qRows }] = await Promise.all([
     getPublicSettings(c.env.DB),
     getStudentById(c.env.DB, studentId),
-    c.env.DB.prepare('SELECT id, title, category, max_score, topic_focus FROM assessments WHERE id = ?')
+    c.env.DB.prepare(
+      'SELECT id, title, assessment_type, category, max_score, topic_focus FROM assessments WHERE id = ?'
+    )
       .bind(assessmentId)
       .first<{
         id: number;
         title: string;
+        assessment_type: string;
         category: string;
         max_score: number;
         topic_focus: string;
       }>(),
     c.env.DB.prepare(
-      `SELECT a.title, a.assessment_date, a.max_score, fe.score, fe.absent
-       FROM feedback_entries fe
-       JOIN assessments a ON a.id = fe.assessment_id
-       WHERE fe.student_id = ? AND a.id != ? AND fe.score IS NOT NULL AND fe.absent = 0
-       ORDER BY a.assessment_date DESC LIMIT 4`
+      `SELECT aq.label, aq.skill_tag, aq.max_marks, qs.marks
+       FROM assessment_questions aq
+       JOIN question_scores qs ON qs.question_id = aq.id
+       WHERE aq.assessment_id = ? AND qs.student_id = ? AND qs.marks IS NOT NULL`
     )
-      .bind(studentId, assessmentId)
-      .all<{
-        title: string;
-        assessment_date: string;
-        max_score: number;
-        score: number;
-        absent: number;
-      }>(),
+      .bind(assessmentId, studentId)
+      .all<{ label: string; skill_tag: string; max_marks: number; marks: number }>(),
   ]);
 
   if (!student || !assessment) {
     return c.json({ error: 'Student or assessment not found.' }, 404);
+  }
+
+  const weakQuestions: string[] = [];
+  const strongQuestions: string[] = [];
+  for (const q of qRows) {
+    const pct = q.max_marks > 0 ? (q.marks / q.max_marks) * 100 : 0;
+    const tag = q.skill_tag ? `${q.label} (${q.skill_tag}): ${q.marks}/${q.max_marks}` : `${q.label}: ${q.marks}/${q.max_marks}`;
+    if (pct < 50) weakQuestions.push(tag);
+    else if (pct >= 90) strongQuestions.push(tag);
   }
 
   const absent = Boolean(body.absent);
@@ -1605,11 +1924,12 @@ app.post('/api/teacher/ai/draft-entry-feedback', async (c) => {
       : null;
 
   try {
-    const draft = await draftEntryFeedbackWithGemini(c.env, {
+    const draft = await draftEntryFeedback(c.env, {
       schoolName: settings.teacherName || 'Scotch College Mathematics',
       studentName: student.name,
       className: student.class_name,
       assessmentTitle: assessment.title,
+      assessmentType: assessment.assessment_type === 'formative' ? 'Formative' : 'Summative',
       category: assessment.category,
       topicFocus: assessment.topic_focus || '',
       score,
@@ -1618,18 +1938,13 @@ app.post('/api/teacher/ai/draft-entry-feedback', async (c) => {
       absent,
       masteryLevel: String(body.masteryLevel ?? '').trim(),
       teacherHint: String(body.teacherHint ?? '').trim(),
-      previousResults: prevRows.map((r) => ({
-        title: r.title,
-        date: r.assessment_date,
-        percentage:
-          r.max_score > 0 ? Math.round((r.score / r.max_score) * 1000) / 10 : null,
-      })),
+      weakQuestions,
+      strongQuestions,
     });
-
     return c.json({ ok: true, draft });
   } catch (err) {
     return c.json(
-      { error: err instanceof Error ? err.message : 'Failed to draft feedback with Gemini.' },
+      { error: err instanceof Error ? err.message : 'Failed to draft feedback.' },
       500
     );
   }
@@ -1653,7 +1968,6 @@ app.post('/api/teacher/reports', async (c) => {
     teacherInputs: string;
     tone: string;
     modelUsed: string;
-    published: boolean;
   }>(c);
 
   const studentId = Number(body.studentId);
@@ -1670,7 +1984,7 @@ app.post('/api/teacher/reports', async (c) => {
        student_id, term, title, summary, strengths, growth_areas, recommendations,
        effort_rating, homework_rating, participation_rating, teacher_inputs,
        tone, model_used, published, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
   )
     .bind(
       studentId,
@@ -1686,7 +2000,6 @@ app.post('/api/teacher/reports', async (c) => {
       String(body.teacherInputs ?? '').trim(),
       String(body.tone ?? 'formal').trim(),
       String(body.modelUsed ?? '').trim(),
-      body.published ? 1 : 0,
       now,
       now
     )
@@ -1720,7 +2033,6 @@ app.patch('/api/teacher/reports/:id', async (c) => {
     teacherInputs: string;
     tone: string;
     modelUsed: string;
-    published: boolean;
   }>(c);
 
   const title = body.title !== undefined ? String(body.title).trim() : String(existing.title);
@@ -1731,7 +2043,7 @@ app.patch('/api/teacher/reports/:id', async (c) => {
     `UPDATE student_reports SET
        term = ?, title = ?, summary = ?, strengths = ?, growth_areas = ?, recommendations = ?,
        effort_rating = ?, homework_rating = ?, participation_rating = ?, teacher_inputs = ?,
-       tone = ?, model_used = ?, published = ?, updated_at = ?
+       tone = ?, model_used = ?, updated_at = ?
      WHERE id = ?`
   )
     .bind(
@@ -1757,7 +2069,6 @@ app.patch('/api/teacher/reports/:id', async (c) => {
         : String(existing.teacher_inputs),
       body.tone !== undefined ? String(body.tone).trim() : String(existing.tone),
       body.modelUsed !== undefined ? String(body.modelUsed).trim() : String(existing.model_used),
-      body.published !== undefined ? (body.published ? 1 : 0) : Number(existing.published),
       new Date().toISOString(),
       id
     )
@@ -1787,10 +2098,8 @@ app.patch('/api/teacher/settings', async (c) => {
     portalName: string;
     teacherName: string;
     currentTerm: string;
-    allowNamePicker: boolean;
     showGradeBands: boolean;
-    allowStudentReflection: boolean;
-    showDemoHint: boolean;
+    reportTemplate: string;
   }>(c);
 
   if (typeof body.portalName === 'string' && body.portalName.trim()) {
@@ -1802,17 +2111,11 @@ app.patch('/api/teacher/settings', async (c) => {
   if (typeof body.currentTerm === 'string' && body.currentTerm.trim()) {
     await setSetting(c.env.DB, 'current_term', body.currentTerm.trim());
   }
-  if (typeof body.allowNamePicker === 'boolean') {
-    await setSetting(c.env.DB, 'allow_name_picker', body.allowNamePicker ? 'true' : 'false');
-  }
   if (typeof body.showGradeBands === 'boolean') {
     await setSetting(c.env.DB, 'show_grade_bands', body.showGradeBands ? 'true' : 'false');
   }
-  if (typeof body.allowStudentReflection === 'boolean') {
-    await setSetting(c.env.DB, 'allow_student_reflection', body.allowStudentReflection ? 'true' : 'false');
-  }
-  if (typeof body.showDemoHint === 'boolean') {
-    await setSetting(c.env.DB, 'show_demo_hint', body.showDemoHint ? 'true' : 'false');
+  if (typeof body.reportTemplate === 'string') {
+    await setSetting(c.env.DB, 'report_template', body.reportTemplate.trim());
   }
 
   return c.json({ ok: true, settings: await getPublicSettings(c.env.DB) });
@@ -1825,7 +2128,6 @@ app.post('/api/teacher/change-passcode', async (c) => {
   const body = await readJson<{ currentPasscode: string; newPasscode: string }>(c);
   const currentPasscode = String(body.currentPasscode ?? '').trim();
   const newPasscode = String(body.newPasscode ?? '').trim();
-
   if (newPasscode.length < 4) {
     return c.json({ error: 'New passcode must be at least 4 characters.' }, 400);
   }
@@ -1853,6 +2155,8 @@ app.get('/api/teacher/export', async (c) => {
     { results: classes },
     { results: students },
     { results: assessments },
+    { results: questions },
+    { results: questionScores },
     { results: entries },
     { results: notes },
     { results: reports },
@@ -1860,8 +2164,10 @@ app.get('/api/teacher/export', async (c) => {
   ] = await Promise.all([
     getPublicSettings(c.env.DB),
     c.env.DB.prepare('SELECT * FROM classes').all(),
-    c.env.DB.prepare('SELECT id, class_id, student_code, name, pronouns, active, created_at FROM students').all(),
+    c.env.DB.prepare('SELECT id, class_id, name, pronouns, active, created_at FROM students').all(),
     c.env.DB.prepare('SELECT * FROM assessments').all(),
+    c.env.DB.prepare('SELECT * FROM assessment_questions').all(),
+    c.env.DB.prepare('SELECT * FROM question_scores').all(),
     c.env.DB.prepare('SELECT * FROM feedback_entries').all(),
     c.env.DB.prepare('SELECT * FROM general_notes').all(),
     c.env.DB.prepare('SELECT * FROM student_reports').all(),
@@ -1874,6 +2180,8 @@ app.get('/api/teacher/export', async (c) => {
     classes,
     students,
     assessments,
+    assessmentQuestions: questions,
+    questionScores,
     feedbackEntries: entries,
     generalNotes: notes,
     studentReports: reports,

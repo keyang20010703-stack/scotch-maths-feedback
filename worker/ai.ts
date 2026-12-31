@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import type { AiStatus, Env } from './types';
+import type { AiProvider, AiStatus, Env } from './types';
 import { getSetting } from './seed';
 
 export const ALLOWED_GEMINI_MODELS = [
@@ -11,6 +11,15 @@ export const ALLOWED_GEMINI_MODELS = [
 
 export type GeminiModelId = (typeof ALLOWED_GEMINI_MODELS)[number];
 export const DEFAULT_GEMINI_MODEL: GeminiModelId = 'gemini-helium';
+
+export const CLOUDFLARE_PRIMARY_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+export const CLOUDFLARE_FALLBACK_MODEL = '@cf/meta/llama-3.1-8b-instruct';
+
+export const DEFAULT_REPORT_TEMPLATE = `Structure the report cleanly in Australian English (third person for formal reports):
+1. Opening statement summarizing overall progress and achievement across summative assessments.
+2. Specific mathematical strengths referencing concrete topics/skills demonstrated well.
+3. Constructive focus areas (Zone of Proximal Development) and practical next steps for upcoming topics.
+4. Brief note on classroom effort, homework consistency, and participation.`;
 
 function maskApiKey(key: string): string {
   const trimmed = key.trim();
@@ -25,49 +34,82 @@ export function normalizeModel(model: string | null | undefined): GeminiModelId 
   return DEFAULT_GEMINI_MODEL;
 }
 
-export async function resolveGeminiConfig(
-  env: Env
-): Promise<{ apiKey: string | null; source: 'settings' | 'secret' | 'none'; model: GeminiModelId }> {
-  const [savedKey, savedModel] = await Promise.all([
+export function normalizeProvider(provider: string | null | undefined): AiProvider {
+  return provider === 'gemini' ? 'gemini' : 'cloudflare';
+}
+
+export async function resolveAiConfig(env: Env): Promise<{
+  provider: AiProvider;
+  cloudflareAvailable: boolean;
+  geminiKey: string | null;
+  geminiSource: 'settings' | 'secret' | 'none';
+  geminiModel: GeminiModelId;
+}> {
+  const [savedProvider, savedKey, savedModel] = await Promise.all([
+    getSetting(env.DB, 'ai_provider', 'cloudflare'),
     getSetting(env.DB, 'gemini_api_key', ''),
     getSetting(env.DB, 'gemini_model', DEFAULT_GEMINI_MODEL),
   ]);
 
-  const model = normalizeModel(savedModel);
+  const geminiModel = normalizeModel(savedModel);
+  let geminiKey: string | null = null;
+  let geminiSource: 'settings' | 'secret' | 'none' = 'none';
   if (savedKey.trim()) {
-    return { apiKey: savedKey.trim(), source: 'settings', model };
+    geminiKey = savedKey.trim();
+    geminiSource = 'settings';
+  } else if (env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim()) {
+    geminiKey = env.GEMINI_API_KEY.trim();
+    geminiSource = 'secret';
   }
-  if (env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim()) {
-    return { apiKey: env.GEMINI_API_KEY.trim(), source: 'secret', model };
-  }
-  return { apiKey: null, source: 'none', model };
-}
 
-export async function getAiStatus(env: Env): Promise<AiStatus> {
-  const cfg = await resolveGeminiConfig(env);
+  const provider = normalizeProvider(savedProvider);
+  const cloudflareAvailable = Boolean(env.AI);
+
   return {
-    configured: Boolean(cfg.apiKey),
-    source: cfg.source,
-    keyPreview: cfg.apiKey ? maskApiKey(cfg.apiKey) : null,
-    model: cfg.model,
+    provider,
+    cloudflareAvailable,
+    geminiKey,
+    geminiSource,
+    geminiModel,
   };
 }
 
-function formatGeminiError(err: unknown): string {
+export async function getAiStatus(env: Env): Promise<AiStatus> {
+  const cfg = await resolveAiConfig(env);
+  const activeReady =
+    cfg.provider === 'gemini' ? Boolean(cfg.geminiKey) : cfg.cloudflareAvailable;
+  const activeLabel =
+    cfg.provider === 'gemini'
+      ? `Gemini (${cfg.geminiModel})`
+      : 'Built-in Free AI (Llama 3.3 70B)';
+
+  return {
+    provider: cfg.provider,
+    cloudflareAvailable: cfg.cloudflareAvailable,
+    cloudflareModel: CLOUDFLARE_PRIMARY_MODEL,
+    geminiConfigured: Boolean(cfg.geminiKey),
+    geminiSource: cfg.geminiSource,
+    geminiKeyPreview: cfg.geminiKey ? maskApiKey(cfg.geminiKey) : null,
+    geminiModel: cfg.geminiModel,
+    activeReady,
+    activeLabel,
+  };
+}
+
+function formatAiError(err: unknown, provider: AiProvider): string {
   const raw = err instanceof Error ? err.message : String(err);
-  if (/API_KEY_INVALID|API key not valid|401|UNAUTHENTICATED/i.test(raw)) {
-    return 'Gemini API key appears invalid. Please verify your key in Settings.';
+  if (provider === 'gemini') {
+    if (/API_KEY_INVALID|API key not valid|401|UNAUTHENTICATED/i.test(raw)) {
+      return 'Gemini API key appears invalid. Please verify your key in Settings.';
+    }
+    if (/RESOURCE_EXHAUSTED|429|quota/i.test(raw)) {
+      return 'Gemini API quota reached. You can switch to Built-in Free AI in Settings or copy the prompt to Gemini Web.';
+    }
+    if (/403|PERMISSION_DENIED/i.test(raw)) {
+      return 'Your Gemini API key does not have access to this model. Try switching to Gemini Helium or Built-in Free AI.';
+    }
   }
-  if (/RESOURCE_EXHAUSTED|429|quota/i.test(raw)) {
-    return 'Gemini API quota limit reached. Please check your Google AI Studio quota or try a lighter model (e.g. Gemini 3.5 Flash-Lite).';
-  }
-  if (/403|PERMISSION_DENIED/i.test(raw)) {
-    return 'Your Gemini API key does not have permission for this model. Try switching to Gemini Helium in Settings.';
-  }
-  if (/404|NOT_FOUND/i.test(raw)) {
-    return 'Selected Gemini model was not found for your account. Try switching to Gemini Helium in Settings.';
-  }
-  return raw.length > 220 ? `${raw.slice(0, 220)}...` : raw;
+  return raw.length > 240 ? `${raw.slice(0, 240)}...` : raw;
 }
 
 function extractJsonObject<T>(text: string | null | undefined): T {
@@ -77,7 +119,7 @@ function extractJsonObject<T>(text: string | null | undefined): T {
     .replace(/\s*```$/i, '')
     .trim();
   if (!cleaned) {
-    throw new Error('Gemini returned an empty response. Please try again.');
+    throw new Error('AI returned an empty response. Please try again.');
   }
   try {
     return JSON.parse(cleaned) as T;
@@ -87,19 +129,85 @@ function extractJsonObject<T>(text: string | null | undefined): T {
     if (start >= 0 && end > start) {
       return JSON.parse(cleaned.slice(start, end + 1)) as T;
     }
-    throw new Error('Could not parse structured response from Gemini.');
+    throw new Error('Could not parse structured JSON from AI response. Please try again.');
   }
 }
 
-export async function testGeminiConnection(
-  env: Env,
-  overrideApiKey?: string,
-  overrideModel?: string
-): Promise<{ model: GeminiModelId; reply: string }> {
-  const cfg = await resolveGeminiConfig(env);
-  const apiKey = overrideApiKey?.trim() || cfg.apiKey;
-  const model = normalizeModel(overrideModel || cfg.model);
+async function runCloudflareText(
+  ai: Ai,
+  systemInstruction: string,
+  prompt: string,
+  maxTokens = 1100
+): Promise<{ text: string; model: string }> {
+  const messages = [
+    { role: 'system', content: systemInstruction },
+    { role: 'user', content: prompt },
+  ];
 
+  const extractText = (res: unknown): string => {
+    if (typeof res === 'string') return res;
+    if (res && typeof res === 'object') {
+      const r = res as Record<string, unknown>;
+      if (typeof r.response === 'string') return r.response;
+      if (r.response && typeof r.response === 'object') return JSON.stringify(r.response);
+      if (Array.isArray(r.choices)) {
+        const first = r.choices[0] as { message?: { content?: string } } | undefined;
+        if (first?.message?.content) return first.message.content;
+      }
+    }
+    return '';
+  };
+
+  try {
+    const res = await (ai.run as (model: string, input: Record<string, unknown>) => Promise<unknown>)(
+      CLOUDFLARE_PRIMARY_MODEL,
+      { messages, max_tokens: maxTokens }
+    );
+    const text = extractText(res);
+    if (text.trim()) return { text, model: 'Llama 3.3 70B (Cloudflare Free AI)' };
+  } catch {
+    // Fallback to faster 8B model if primary is busy
+  }
+
+  const fallbackRes = await (
+    ai.run as (model: string, input: Record<string, unknown>) => Promise<unknown>
+  )(CLOUDFLARE_FALLBACK_MODEL, { messages, max_tokens: maxTokens });
+  return {
+    text: extractText(fallbackRes),
+    model: 'Llama 3.1 8B (Cloudflare Free AI)',
+  };
+}
+
+export async function testAiConnection(
+  env: Env,
+  opts?: { provider?: AiProvider; apiKey?: string; model?: string }
+): Promise<{ provider: AiProvider; model: string; reply: string }> {
+  const cfg = await resolveAiConfig(env);
+  const provider = opts?.provider ? normalizeProvider(opts.provider) : cfg.provider;
+
+  if (provider === 'cloudflare') {
+    if (!env.AI) {
+      throw new Error('Cloudflare Workers AI binding is not available in this environment.');
+    }
+    try {
+      const res = await runCloudflareText(
+        env.AI,
+        'You are a concise test assistant.',
+        'Reply with exactly one word: Ready',
+        24
+      );
+      return {
+        provider: 'cloudflare',
+        model: res.model,
+        reply: res.text.trim() || 'Ready',
+      };
+    } catch (err) {
+      throw new Error(formatAiError(err, 'cloudflare'));
+    }
+  }
+
+  const apiKey = opts?.apiKey?.trim() || cfg.geminiKey;
+  const model = normalizeModel(opts?.model || cfg.geminiModel);
   if (!apiKey) {
     throw new Error('No Gemini API key configured yet.');
   }
@@ -110,16 +218,15 @@ export async function testGeminiConnection(
       model,
       input: 'Reply with exactly: Ready',
       store: false,
-      generation_config: {
-        max_output_tokens: 32,
-      },
+      generation_config: { max_output_tokens: 32 },
     });
     return {
+      provider: 'gemini',
       model,
       reply: (interaction.output_text || 'Ready').trim(),
     };
   } catch (err) {
-    throw new Error(formatGeminiError(err));
+    throw new Error(formatAiError(err, 'gemini'));
   }
 }
 
@@ -136,9 +243,14 @@ export interface StudentReportContext {
   homeworkRating: string;
   participationRating: string;
   teacherNotes: string;
-  averagePct: number | null;
+  reportTemplate: string;
+  summativeAvgPct: number | null;
+  formativeAvgPct: number | null;
+  meanZScore: number | null;
+  cohortStanding: string;
   assessments: Array<{
     title: string;
+    assessmentType: 'summative' | 'formative';
     category: string;
     date: string;
     topicFocus: string;
@@ -146,12 +258,18 @@ export interface StudentReportContext {
     maxScore: number;
     percentage: number | null;
     absent: boolean;
+    band: string;
+    zScore: number | null;
     masteryLevel: string;
     comment: string;
     strengths: string;
     nextSteps: string;
-    studentReflection: string;
   }>;
+  skillProfile: {
+    strongSkills: Array<{ skill: string; pct: number }>;
+    zpdSkills: Array<{ skill: string; pct: number }>;
+    gapSkills: Array<{ skill: string; pct: number }>;
+  };
   generalNotes: Array<{
     title: string;
     body: string;
@@ -165,18 +283,14 @@ export interface GeneratedReportResult {
   strengths: string;
   growth_areas: string;
   recommendations: string;
-  model: GeminiModelId;
+  model: string;
 }
 
-export async function generateStudentReportWithGemini(
-  env: Env,
-  ctx: StudentReportContext
-): Promise<GeneratedReportResult> {
-  const cfg = await resolveGeminiConfig(env);
-  if (!cfg.apiKey) {
-    throw new Error('Gemini API key is not configured. Open Settings to add your Gemini API key.');
-  }
-
+export function buildReportPrompts(ctx: StudentReportContext): {
+  systemInstruction: string;
+  userPrompt: string;
+  webPrompt: string;
+} {
   const wordGuide =
     ctx.length === 'short'
       ? '90–120 words'
@@ -186,10 +300,10 @@ export async function generateStudentReportWithGemini(
 
   const toneGuide =
     ctx.tone === 'encouraging'
-      ? 'Warm, supportive, and motivating while remaining clear and honest. Suitable for sharing directly with the student and their family.'
+      ? 'Warm, supportive, and motivating while staying honest and evidence-based.'
       : ctx.tone === 'concise'
-      ? 'Crisp, direct, and matter-of-fact with zero fluff. Focus strictly on key mathematical evidence and actionable priorities.'
-      : 'Formal Australian secondary school report style (third person, balanced, professional, constructive — ready for a Scotch College term/semester report).';
+      ? 'Crisp, direct, and matter-of-fact with zero fluff.'
+      : 'Formal Australian secondary school report style (third person, balanced, professional, ready for a Scotch College term/semester report).';
 
   const pronounInstruction =
     ctx.pronouns === 'he/him'
@@ -200,79 +314,189 @@ export async function generateStudentReportWithGemini(
       ? 'Use they/them/their pronouns when referring to the student.'
       : 'Refer to the student using their first name rather than assuming gendered pronouns.';
 
+  const formatGuide = ctx.reportTemplate.trim() || DEFAULT_REPORT_TEMPLATE;
+
   const systemInstruction = [
     `You are an experienced secondary Mathematics teacher at ${ctx.schoolName} writing an authentic student progress report.`,
     'Always write in natural Australian English spelling (e.g., practise [verb], behaviour, organisation, factorise, recognise, analyse, maths).',
     pronounInstruction,
     `Tone: ${toneGuide}`,
     `Summary length target: ${wordGuide}.`,
-    'Ground every observation strictly in the student data provided. Never invent exams, topics, or scores not present in the input.',
-    'Write like a real, thoughtful teacher — clear, specific, and human. Avoid generic AI clichés (never use words like "delve", "testament", "tapestry", "commendable journey", or "holistic").',
-    'Return valid JSON matching the requested schema.',
+    'Ground every observation strictly in the provided data. Never invent exams, topics, or scores not present in the input.',
+    'Do NOT mention raw statistical terms like "Z-score" or "Bottom 15%" verbatim in the student/parent-facing prose; translate standing gracefully into professional teacher phrasing (e.g. "achieved at a very high standard", "tracking steadily", "would benefit from targeted consolidation").',
+    'Avoid generic AI clichés (never use "delve", "testament", "tapestry", "commendable journey", or "holistic").',
+    'Follow these Report Format & Style Guidelines:',
+    formatGuide,
   ].join('\n');
 
-  const assessmentLines =
-    ctx.assessments.length === 0
-      ? 'No formal assessments recorded yet for this period.'
-      : ctx.assessments
+  const summativeList = ctx.assessments.filter((a) => a.assessmentType === 'summative');
+  const formativeList = ctx.assessments.filter((a) => a.assessmentType === 'formative');
+
+  const formatAssessmentBlock = (list: typeof ctx.assessments) =>
+    list.length === 0
+      ? 'None recorded yet.'
+      : list
           .map((a, idx) => {
             const scoreText = a.absent
               ? 'Absent'
               : a.score !== null
               ? `${a.score}/${a.maxScore} (${a.percentage}%)`
               : 'Not scored';
-            const parts = [
-              `${idx + 1}. ${a.title} [${a.category}, ${a.date}] — Score: ${scoreText}`,
+            const statsBits = [
+              a.band ? `Cohort standing: ${a.band}` : '',
+              a.zScore !== null ? `Z-score: ${a.zScore >= 0 ? `+${a.zScore}` : a.zScore}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            return [
+              `${idx + 1}. ${a.title} [${a.category}, ${a.date}] — ${scoreText}${statsBits ? ` (${statsBits})` : ''}`,
               a.topicFocus ? `   Topic: ${a.topicFocus}` : '',
-              a.masteryLevel ? `   Mastery: ${a.masteryLevel}` : '',
-              a.comment ? `   Teacher comment: ${a.comment}` : '',
-              a.strengths ? `   Strengths noted: ${a.strengths}` : '',
-              a.nextSteps ? `   Next steps noted: ${a.nextSteps}` : '',
-              a.studentReflection ? `   Student reflection: ${a.studentReflection}` : '',
-            ].filter(Boolean);
-            return parts.join('\n');
+              a.masteryLevel ? `   Progress: ${a.masteryLevel}` : '',
+              a.comment ? `   Teacher note: ${a.comment}` : '',
+              a.strengths ? `   Strengths: ${a.strengths}` : '',
+              a.nextSteps ? `   Next steps: ${a.nextSteps}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n');
           })
-          .join('\n\n');
+          .join('\n');
+
+  const skillLines: string[] = [];
+  if (ctx.skillProfile.strongSkills.length > 0) {
+    skillLines.push(
+      `- Strong / Mastered skills (≥80%): ${ctx.skillProfile.strongSkills
+        .map((s) => `${s.skill} (${s.pct}%)`)
+        .join(', ')}`
+    );
+  }
+  if (ctx.skillProfile.zpdSkills.length > 0) {
+    skillLines.push(
+      `- Zone of Proximal Development / Developing skills (50–79%): ${ctx.skillProfile.zpdSkills
+        .map((s) => `${s.skill} (${s.pct}%)`)
+        .join(', ')}`
+    );
+  }
+  if (ctx.skillProfile.gapSkills.length > 0) {
+    skillLines.push(
+      `- Skills needing consolidation (<50%): ${ctx.skillProfile.gapSkills
+        .map((s) => `${s.skill} (${s.pct}%)`)
+        .join(', ')}`
+    );
+  }
 
   const notesLines =
     ctx.generalNotes.length === 0
       ? 'None'
       : ctx.generalNotes.map((n) => `- ${n.title} (${n.date}): ${n.body}`).join('\n');
 
-  const prompt = [
+  const dataBlock = [
     `Student: ${ctx.studentName}`,
     `Class: ${ctx.className} (${ctx.yearLevel})`,
     `Reporting Period: ${ctx.term}`,
-    `Overall Graded Average: ${ctx.averagePct !== null ? `${ctx.averagePct}%` : 'No numeric scores yet'}`,
+    `Summative Average (counts toward grade): ${ctx.summativeAvgPct !== null ? `${ctx.summativeAvgPct}%` : 'No summative scores yet'}`,
+    `Formative Average (practice / diagnostic): ${ctx.formativeAvgPct !== null ? `${ctx.formativeAvgPct}%` : 'No formative scores yet'}`,
+    `Cohort Context (internal reference only): ${ctx.cohortStanding || 'N/A'}${ctx.meanZScore !== null ? `, Mean Z-score: ${ctx.meanZScore >= 0 ? `+${ctx.meanZScore}` : ctx.meanZScore}` : ''}`,
     '',
-    'Classroom Habits & Ratings:',
+    'Classroom Habits:',
     `- Effort: ${ctx.effortRating || 'Not specified'}`,
     `- Homework: ${ctx.homeworkRating || 'Not specified'}`,
-    `- Class Participation: ${ctx.participationRating || 'Not specified'}`,
-    ctx.teacherNotes ? `- Additional teacher observations: ${ctx.teacherNotes}` : '',
+    `- Participation: ${ctx.participationRating || 'Not specified'}`,
+    ctx.teacherNotes ? `- Extra teacher observations: ${ctx.teacherNotes}` : '',
     '',
-    'Assessment Record (chronological or recent):',
-    assessmentLines,
+    'Summative Assessments:',
+    formatAssessmentBlock(summativeList),
     '',
-    'General Progress Notes:',
-    notesLines,
-    '',
-    'Generate a structured student mathematics report with:',
-    '1. title: clean report heading (e.g. "Term 1, 2026 Mathematics Progress Report")',
-    '2. summary: one or two cohesive paragraphs of polished report prose suitable for an Australian school report card',
-    '3. strengths: 2–3 concise bullet lines (separated by newlines, each starting with "• ") highlighting specific mathematical strengths',
-    '4. growth_areas: 1–2 concise bullet lines (each starting with "• ") identifying specific skills or habits to strengthen',
-    '5. recommendations: 1–2 actionable next steps (each starting with "• ") for study habits or focus areas next term',
+    'Formative Assessments:',
+    formatAssessmentBlock(formativeList),
+    skillLines.length > 0 ? '\nSkill-Level Breakdown (from Question Logging):\n' + skillLines.join('\n') : '',
+    ctx.generalNotes.length > 0 ? '\nGeneral Teacher Notes:\n' + notesLines : '',
   ]
     .filter((line) => line !== undefined)
     .join('\n');
 
+  const userPrompt = [
+    dataBlock,
+    '',
+    'Return ONLY a valid JSON object (no markdown fences) with these exact string keys:',
+    '- "title": clean report heading (e.g. "Term 1, 2026 Mathematics Progress Report")',
+    '- "summary": cohesive polished school report narrative following the format guidelines and length target',
+    '- "strengths": 2–3 concise bullet lines (separated by newlines, each starting with "• ")',
+    '- "growth_areas": 1–2 concise bullet lines (each starting with "• ") focusing on ZPD / consolidation areas',
+    '- "recommendations": 1–2 actionable next-step bullets (each starting with "• ") for next term',
+  ].join('\n');
+
+  const webPrompt = [
+    systemInstruction,
+    '',
+    '--- STUDENT DATA ---',
+    dataBlock,
+    '',
+    '--- OUTPUT FORMAT ---',
+    'Please write:',
+    '1) Report Narrative (ready to paste into the school reporting system)',
+    '2) Key Strengths (2–3 concise bullets)',
+    '3) Areas for Growth (1–2 concise bullets)',
+    '4) Recommendations for Next Term (1–2 concise bullets)',
+  ].join('\n');
+
+  return { systemInstruction, userPrompt, webPrompt };
+}
+
+export async function generateStudentReport(
+  env: Env,
+  ctx: StudentReportContext,
+  overrideProvider?: AiProvider
+): Promise<GeneratedReportResult> {
+  const cfg = await resolveAiConfig(env);
+  const provider = overrideProvider ? normalizeProvider(overrideProvider) : cfg.provider;
+  const { systemInstruction, userPrompt } = buildReportPrompts(ctx);
+
+  if (provider === 'cloudflare') {
+    if (!env.AI) {
+      throw new Error(
+        'Built-in Cloudflare AI is unavailable in this environment. Switch to Gemini API in Settings or use Copy Prompt for Gemini Web.'
+      );
+    }
+    try {
+      const res = await runCloudflareText(
+        env.AI,
+        `${systemInstruction}\nAlways output valid raw JSON only.`,
+        userPrompt,
+        1200
+      );
+      const parsed = extractJsonObject<{
+        title?: string;
+        summary?: string;
+        strengths?: string;
+        growth_areas?: string;
+        recommendations?: string;
+      }>(res.text);
+
+      return {
+        title: (parsed.title || `${ctx.term} Mathematics Progress Report`).trim(),
+        summary: (parsed.summary || '').trim(),
+        strengths: (parsed.strengths || '').trim(),
+        growth_areas: (parsed.growth_areas || '').trim(),
+        recommendations: (parsed.recommendations || '').trim(),
+        model: res.model,
+      };
+    } catch (err) {
+      throw new Error(formatAiError(err, 'cloudflare'));
+    }
+  }
+
+  if (!cfg.geminiKey) {
+    throw new Error(
+      'Gemini API key is not configured. Add your key in Settings or switch to Built-in Free AI.'
+    );
+  }
+
   try {
-    const ai = new GoogleGenAI({ apiKey: cfg.apiKey });
+    const ai = new GoogleGenAI({ apiKey: cfg.geminiKey });
     const interaction = await ai.interactions.create({
-      model: cfg.model,
+      model: cfg.geminiModel,
       system_instruction: systemInstruction,
-      input: prompt,
+      input: userPrompt,
       store: false,
       response_format: {
         type: 'text',
@@ -305,10 +529,10 @@ export async function generateStudentReportWithGemini(
       strengths: (parsed.strengths || '').trim(),
       growth_areas: (parsed.growth_areas || '').trim(),
       recommendations: (parsed.recommendations || '').trim(),
-      model: cfg.model,
+      model: cfg.geminiModel,
     };
   } catch (err) {
-    throw new Error(formatGeminiError(err));
+    throw new Error(formatAiError(err, 'gemini'));
   }
 }
 
@@ -317,6 +541,7 @@ export interface EntryFeedbackContext {
   studentName: string;
   className: string;
   assessmentTitle: string;
+  assessmentType: string;
   category: string;
   topicFocus: string;
   score: number | null;
@@ -325,39 +550,26 @@ export interface EntryFeedbackContext {
   absent: boolean;
   masteryLevel: string;
   teacherHint: string;
-  previousResults: Array<{
-    title: string;
-    percentage: number | null;
-    date: string;
-  }>;
+  weakQuestions: string[];
+  strongQuestions: string[];
 }
 
-export async function draftEntryFeedbackWithGemini(
+export async function draftEntryFeedback(
   env: Env,
   ctx: EntryFeedbackContext
-): Promise<{ comment: string; strengths: string; next_steps: string; model: GeminiModelId }> {
-  const cfg = await resolveGeminiConfig(env);
-  if (!cfg.apiKey) {
-    throw new Error('Gemini API key is not configured. Open Settings to add your Gemini API key.');
-  }
+): Promise<{ comment: string; strengths: string; next_steps: string; model: string }> {
+  const cfg = await resolveAiConfig(env);
 
   const systemInstruction = [
-    `You are a secondary Mathematics teacher at ${ctx.schoolName} writing concise, encouraging, direct-to-student feedback (second person: "you", addressing the student by first name).`,
+    `You are a secondary Mathematics teacher at ${ctx.schoolName} writing concise, constructive assessment feedback notes for ${ctx.studentName}.`,
     'Use Australian English spelling (practise, factorise, behaviour, organisation, maths).',
-    'Keep each field crisp, natural, and specific to the maths topic and teacher notes. Never invent mistakes not hinted at.',
-    'Return valid JSON matching the requested schema.',
+    'Keep each field crisp, natural, and grounded strictly in the provided score, skills, and teacher cues.',
+    'Return ONLY valid JSON with keys: comment, strengths, next_steps.',
   ].join('\n');
-
-  const prevText =
-    ctx.previousResults.length === 0
-      ? 'No prior assessments on record.'
-      : ctx.previousResults
-          .map((r) => `${r.title} (${r.date}): ${r.percentage !== null ? `${r.percentage}%` : 'N/A'}`)
-          .join('; ');
 
   const prompt = [
     `Student: ${ctx.studentName} (${ctx.className})`,
-    `Assessment: ${ctx.assessmentTitle} (${ctx.category})`,
+    `Assessment: ${ctx.assessmentTitle} (${ctx.assessmentType} · ${ctx.category})`,
     ctx.topicFocus ? `Topic Focus: ${ctx.topicFocus}` : '',
     `Result: ${
       ctx.absent
@@ -367,21 +579,48 @@ export async function draftEntryFeedbackWithGemini(
         : 'Not scored yet'
     }`,
     ctx.masteryLevel ? `Progress Indicator: ${ctx.masteryLevel}` : '',
-    `Previous Results: ${prevText}`,
-    ctx.teacherHint ? `Teacher's quick notes: ${ctx.teacherHint}` : '',
+    ctx.strongQuestions.length > 0 ? `Strong questions/skills: ${ctx.strongQuestions.join(', ')}` : '',
+    ctx.weakQuestions.length > 0 ? `Questions/skills below 50%: ${ctx.weakQuestions.join(', ')}` : '',
+    ctx.teacherHint ? `Teacher's quick cue: ${ctx.teacherHint}` : '',
     '',
-    'Draft concise feedback with:',
-    '- comment: 1–2 friendly, personal sentences directly to the student',
+    'Return JSON with:',
+    '- comment: 1–2 concise sentences',
     '- strengths: 1 concise sentence on what went well',
-    '- next_steps: 1 specific, practical sentence on what to focus on next',
+    '- next_steps: 1 specific practical focus for next time',
   ]
     .filter(Boolean)
     .join('\n');
 
+  if (cfg.provider === 'cloudflare') {
+    if (!env.AI) {
+      throw new Error('Built-in Cloudflare AI is unavailable. Switch to Gemini API in Settings.');
+    }
+    try {
+      const res = await runCloudflareText(env.AI, systemInstruction, prompt, 450);
+      const parsed = extractJsonObject<{
+        comment?: string;
+        strengths?: string;
+        next_steps?: string;
+      }>(res.text);
+      return {
+        comment: (parsed.comment || '').trim(),
+        strengths: (parsed.strengths || '').trim(),
+        next_steps: (parsed.next_steps || '').trim(),
+        model: res.model,
+      };
+    } catch (err) {
+      throw new Error(formatAiError(err, 'cloudflare'));
+    }
+  }
+
+  if (!cfg.geminiKey) {
+    throw new Error('Gemini API key is not configured. Add your key in Settings or use Built-in Free AI.');
+  }
+
   try {
-    const ai = new GoogleGenAI({ apiKey: cfg.apiKey });
+    const ai = new GoogleGenAI({ apiKey: cfg.geminiKey });
     const interaction = await ai.interactions.create({
-      model: cfg.model,
+      model: cfg.geminiModel,
       system_instruction: systemInstruction,
       input: prompt,
       store: false,
@@ -410,9 +649,9 @@ export async function draftEntryFeedbackWithGemini(
       comment: (parsed.comment || '').trim(),
       strengths: (parsed.strengths || '').trim(),
       next_steps: (parsed.next_steps || '').trim(),
-      model: cfg.model,
+      model: cfg.geminiModel,
     };
   } catch (err) {
-    throw new Error(formatGeminiError(err));
+    throw new Error(formatAiError(err, 'gemini'));
   }
 }

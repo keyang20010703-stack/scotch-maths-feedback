@@ -1,5 +1,5 @@
 import React from 'react';
-import type { MasteryLevel } from '../types';
+import type { AssessmentType, CohortBand, MasteryLevel } from '../types';
 
 export const MasteryBadge: React.FC<{ level: MasteryLevel | string }> = ({ level }) => {
   if (!level) return null;
@@ -20,17 +20,35 @@ export const MasteryBadge: React.FC<{ level: MasteryLevel | string }> = ({ level
   );
 };
 
-export const PublishBadge: React.FC<{ published: boolean }> = ({ published }) => (
-  <span
-    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${
-      published
-        ? 'bg-emerald-50 text-emerald-700 ring-emerald-200/80'
-        : 'bg-slate-100 text-slate-600 ring-slate-200/80'
-    }`}
-  >
+export const AssessmentTypeBadge: React.FC<{ type: AssessmentType | string }> = ({ type }) => {
+  const isFormative = type === 'formative';
+  return (
     <span
-      className={`h-1.5 w-1.5 rounded-full ${published ? 'bg-emerald-500' : 'bg-slate-400'}`}
-    />
-    {published ? 'Published' : 'Draft'}
-  </span>
-);
+      className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${
+        isFormative
+          ? 'bg-sky-50 text-sky-700 ring-sky-200/80'
+          : 'bg-[#9B1C2E]/10 text-[#9B1C2E] ring-[#9B1C2E]/20'
+      }`}
+    >
+      {isFormative ? 'Formative' : 'Summative'}
+    </span>
+  );
+};
+
+export const CohortBandBadge: React.FC<{ band: CohortBand | string }> = ({ band }) => {
+  if (!band) return <span className="text-xs text-slate-300">—</span>;
+  const styles: Record<string, string> = {
+    'Top 15%': 'bg-emerald-50 text-emerald-700 ring-emerald-200/90',
+    'Middle 70%': 'bg-slate-100 text-slate-600 ring-slate-200/80',
+    'Bottom 15%': 'bg-rose-50 text-rose-700 ring-rose-200/90',
+  };
+  return (
+    <span
+      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${
+        styles[band] ?? 'bg-slate-100 text-slate-600 ring-slate-200'
+      }`}
+    >
+      {band}
+    </span>
+  );
+};

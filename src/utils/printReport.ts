@@ -27,7 +27,6 @@ export interface PrintableReportData {
   schoolName: string;
   portalName: string;
   studentName: string;
-  studentCode: string;
   className: string;
   term: string;
   title: string;
@@ -43,7 +42,9 @@ export interface PrintableReportData {
 }
 
 export function openPrintableReport(data: PrintableReportData): void {
-  const numericPcts = data.results
+  const summativeResults = data.results.filter((r) => r.assessment_type === 'summative');
+  const pool = summativeResults.length > 0 ? summativeResults : data.results;
+  const numericPcts = pool
     .filter((r) => !r.absent && r.score !== null)
     .map((r) => calcPercentage(r.score, r.max_score) ?? 0);
   const avgPct =
@@ -67,7 +68,7 @@ export function openPrintableReport(data: PrintableReportData): void {
           <td><strong>${escapeHtml(r.title)}</strong>${
             r.topic_focus ? `<div class="sub">${escapeHtml(r.topic_focus)}</div>` : ''
           }</td>
-          <td>${escapeHtml(r.category)}</td>
+          <td>${r.assessment_type === 'formative' ? 'Formative' : 'Summative'} · ${escapeHtml(r.category)}</td>
           <td>${escapeHtml(formatShortDate(r.assessment_date))}</td>
           <td class="num">${
             r.absent ? 'Absent' : `${formatScore(r.score)} / ${formatScore(r.max_score)}`
@@ -112,46 +113,21 @@ export function openPrintableReport(data: PrintableReportData): void {
     h1 { margin: 4px 0 0; font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
     .meta { text-align: right; font-size: 12px; color: #475569; }
     .meta strong { color: #0F172A; font-size: 14px; display: block; }
-    .kpi-row {
-      display: flex;
-      gap: 12px;
-      margin: 18px 0;
-      flex-wrap: wrap;
-    }
+    .kpi-row { display: flex; gap: 12px; margin: 18px 0; flex-wrap: wrap; }
     .kpi {
-      flex: 1;
-      min-width: 120px;
-      background: #F8FAFC;
-      border: 1px solid #E2E8F0;
-      border-radius: 10px;
-      padding: 10px 14px;
+      flex: 1; min-width: 120px; background: #F8FAFC; border: 1px solid #E2E8F0;
+      border-radius: 10px; padding: 10px 14px;
     }
     .kpi-label { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #64748B; }
     .kpi-val { font-size: 16px; font-weight: 700; margin-top: 2px; color: #0F172A; }
     .section { margin-top: 20px; }
-    .section-title {
-      font-size: 11px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.07em;
-      color: #64748B;
-      margin: 0 0 8px;
-    }
+    .section-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: #64748B; margin: 0 0 8px; }
     .narrative {
-      background: #F8FAFC;
-      border-left: 3px solid #9B1C2E;
-      padding: 14px 16px;
-      border-radius: 0 10px 10px 0;
-      font-size: 13.5px;
-      color: #1E293B;
-      white-space: pre-line;
+      background: #F8FAFC; border-left: 3px solid #9B1C2E; padding: 14px 16px;
+      border-radius: 0 10px 10px 0; font-size: 13.5px; color: #1E293B; white-space: pre-line;
     }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 16px; }
-    .box {
-      border: 1px solid #E2E8F0;
-      border-radius: 10px;
-      padding: 12px 14px;
-    }
+    .box { border: 1px solid #E2E8F0; border-radius: 10px; padding: 12px 14px; }
     .box.green { background: #F0FDF4; border-color: #BBF7D0; }
     .box.amber { background: #FFFBEB; border-color: #FDE68A; }
     .box h3 { margin: 0 0 6px; font-size: 12px; font-weight: 700; color: #0F172A; }
@@ -160,47 +136,22 @@ export function openPrintableReport(data: PrintableReportData): void {
     .box p { margin: 0 0 4px; font-size: 12.5px; }
     table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 12px; }
     th {
-      text-align: left;
-      font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: #64748B;
-      padding: 8px 10px;
-      border-bottom: 1px solid #CBD5E1;
-      background: #F8FAFC;
+      text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em;
+      color: #64748B; padding: 8px 10px; border-bottom: 1px solid #CBD5E1; background: #F8FAFC;
     }
     td { padding: 8px 10px; border-bottom: 1px solid #E2E8F0; vertical-align: top; }
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .sub { font-size: 11px; color: #64748B; margin-top: 2px; }
     .footer {
-      margin-top: 28px;
-      padding-top: 12px;
-      border-top: 1px solid #E2E8F0;
-      display: flex;
-      justify-content: space-between;
-      font-size: 11px;
-      color: #94A3B8;
+      margin-top: 28px; padding-top: 12px; border-top: 1px solid #E2E8F0;
+      display: flex; justify-content: space-between; font-size: 11px; color: #94A3B8;
     }
-    .no-print {
-      display: flex;
-      justify-content: flex-end;
-      gap: 8px;
-      margin-bottom: 16px;
-    }
+    .no-print { display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 16px; }
     .btn {
-      border: none;
-      background: #9B1C2E;
-      color: #FFF;
-      font-weight: 600;
-      font-size: 12px;
-      padding: 8px 16px;
-      border-radius: 8px;
-      cursor: pointer;
+      border: none; background: #9B1C2E; color: #FFF; font-weight: 600; font-size: 12px;
+      padding: 8px 16px; border-radius: 8px; cursor: pointer;
     }
-    @media print {
-      body { padding: 0; }
-      .no-print { display: none; }
-    }
+    @media print { body { padding: 0; } .no-print { display: none; } }
   </style>
 </head>
 <body>
@@ -208,7 +159,6 @@ export function openPrintableReport(data: PrintableReportData): void {
     <div class="no-print">
       <button class="btn" onclick="window.print()">Print / Save as PDF</button>
     </div>
-
     <div class="header">
       <div>
         <div class="school">${escapeHtml(data.schoolName)}</div>
@@ -216,14 +166,13 @@ export function openPrintableReport(data: PrintableReportData): void {
       </div>
       <div class="meta">
         <strong>${escapeHtml(data.studentName)}</strong>
-        ${escapeHtml(data.className)} · ${escapeHtml(data.studentCode)}<br />
+        ${escapeHtml(data.className)}<br />
         ${escapeHtml(data.term)}
       </div>
     </div>
-
     <div class="kpi-row">
       <div class="kpi">
-        <div class="kpi-label">Overall Average</div>
+        <div class="kpi-label">${summativeResults.length > 0 ? 'Summative Average' : 'Overall Average'}</div>
         <div class="kpi-val">${avgPct !== null ? `${formatPercent(avgPct)}${avgGrade ? ` · ${avgGrade}` : ''}` : '—'}</div>
       </div>
       ${habits
@@ -236,29 +185,18 @@ export function openPrintableReport(data: PrintableReportData): void {
         )
         .join('')}
     </div>
-
     <div class="section">
       <div class="section-title">Teacher Report Summary</div>
       <div class="narrative">${escapeHtml(data.summary)}</div>
     </div>
-
     ${
       data.strengths || data.growthAreas
         ? `<div class="grid-2">
-            ${
-              data.strengths
-                ? `<div class="box green"><h3>Key Strengths</h3>${formatLinesHtml(data.strengths)}</div>`
-                : ''
-            }
-            ${
-              data.growthAreas
-                ? `<div class="box amber"><h3>Areas for Growth</h3>${formatLinesHtml(data.growthAreas)}</div>`
-                : ''
-            }
+            ${data.strengths ? `<div class="box green"><h3>Key Strengths</h3>${formatLinesHtml(data.strengths)}</div>` : ''}
+            ${data.growthAreas ? `<div class="box amber"><h3>Areas for Growth</h3>${formatLinesHtml(data.growthAreas)}</div>` : ''}
           </div>`
         : ''
     }
-
     ${
       data.recommendations
         ? `<div class="section">
@@ -267,7 +205,6 @@ export function openPrintableReport(data: PrintableReportData): void {
           </div>`
         : ''
     }
-
     ${
       data.results.length > 0
         ? `<div class="section">
@@ -287,9 +224,8 @@ export function openPrintableReport(data: PrintableReportData): void {
           </div>`
         : ''
     }
-
     <div class="footer">
-      <span>${escapeHtml(data.portalName)} · Confidential Student Report</span>
+      <span>${escapeHtml(data.portalName)} · Student Progress Report</span>
       <span>Generated ${escapeHtml(formatShortDate(new Date().toISOString()))}</span>
     </div>
   </div>

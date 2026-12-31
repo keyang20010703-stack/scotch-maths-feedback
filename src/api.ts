@@ -1,38 +1,77 @@
 import type {
+  AiProvider,
   AiStatus,
+  AssessmentQuestion,
+  AssessmentType,
   AuthState,
-  ClassRecord,
+  CohortBand,
   GeneralNoteItem,
   MarkingEntryRow,
   PublicSettings,
-  RosterItem,
+  QuestionScoreRow,
   StudentReportItem,
   StudentResultItem,
   StudentSummary,
   TeacherAssessmentRow,
   TeacherOverview,
 } from './types';
-
-export interface BootstrapResponse extends AuthState {
-  classes?: ClassRecord[];
-  roster?: RosterItem[];
-}
-
-export interface StudentDashboardResponse {
-  student: StudentSummary;
-  settings: PublicSettings;
-  results: StudentResultItem[];
-  notes: GeneralNoteItem[];
-  reports: StudentReportItem[];
-}
+import type { CohortStats, StudentCohortStanding } from './utils/stats';
 
 export interface AssessmentDetailResponse {
   assessment: TeacherAssessmentRow;
   entries: MarkingEntryRow[];
+  questions: AssessmentQuestion[];
+  questionScores: QuestionScoreRow[];
+}
+
+export interface ClassDetailResponse {
+  classInfo: {
+    id: number;
+    name: string;
+    year_level: string;
+    term: string;
+    archived: number;
+    created_at: string;
+  };
+  assessments: TeacherAssessmentRow[];
+  students: Array<{
+    id: number;
+    name: string;
+    pronouns: string;
+    scores: Record<
+      number,
+      { score: number | null; pct: number | null; absent: boolean; zScore: number | null; band: CohortBand }
+    >;
+    summative_avg: number | null;
+    formative_avg: number | null;
+    all_avg: number | null;
+    summative_z: number | null;
+    formative_z: number | null;
+    all_z: number | null;
+    summative_standing: StudentCohortStanding;
+    formative_standing: StudentCohortStanding;
+    all_standing: StudentCohortStanding;
+  }>;
+  summaryStats: {
+    summative: CohortStats;
+    formative: CohortStats;
+    all: CohortStats;
+  };
 }
 
 export interface StudentProfileResponse {
   student: StudentSummary;
+  summary: {
+    summativeAvgPct: number | null;
+    formativeAvgPct: number | null;
+    meanZScore: number | null;
+    cohortStanding: CohortBand;
+  };
+  skillProfile: {
+    strongSkills: Array<{ skill: string; pct: number }>;
+    zpdSkills: Array<{ skill: string; pct: number }>;
+    gapSkills: Array<{ skill: string; pct: number }>;
+  };
   results: StudentResultItem[];
   notes: GeneralNoteItem[];
   reports: StudentReportItem[];
@@ -55,13 +94,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  bootstrap: () => request<BootstrapResponse>('/api/bootstrap'),
-
-  studentLogin: (payload: { studentId?: number; studentCode?: string; pin: string }) =>
-    request<AuthState>('/api/auth/student-login', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  bootstrap: () => request<AuthState>('/api/bootstrap'),
 
   teacherLogin: (passcode: string) =>
     request<AuthState>('/api/auth/teacher-login', {
@@ -71,52 +104,22 @@ export const api = {
 
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
-  // Student
-  studentDashboard: () => request<StudentDashboardResponse>('/api/student/dashboard'),
-
-  acknowledgeResult: (entryId: number, reflection?: string) =>
-    request<{ ok: boolean; student_read_at: string; student_reflection: string }>(
-      `/api/student/results/${entryId}/acknowledge`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ reflection }),
-      }
-    ),
-
-  acknowledgeNote: (noteId: number, reflection?: string) =>
-    request<{ ok: boolean; student_read_at: string; student_reflection: string }>(
-      `/api/student/notes/${noteId}/acknowledge`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ reflection }),
-      }
-    ),
-
-  acknowledgeReport: (reportId: number) =>
-    request<{ ok: boolean; student_read_at: string }>(
-      `/api/student/reports/${reportId}/acknowledge`,
-      { method: 'POST' }
-    ),
-
-  studentChangePin: (currentPin: string, newPin: string) =>
-    request<{ ok: boolean }>('/api/student/change-pin', {
-      method: 'POST',
-      body: JSON.stringify({ currentPin, newPin }),
-    }),
-
-  // Teacher
   teacherOverview: () => request<TeacherOverview>('/api/teacher/overview'),
 
+  getClassDetail: (classId: number) =>
+    request<ClassDetailResponse>(`/api/teacher/classes/${classId}`),
+
+  // Assessments
   createAssessment: (payload: {
     classId: number;
     title: string;
+    assessmentType: AssessmentType;
     category: string;
     assessmentDate: string;
     term: string;
     maxScore: number;
     topicFocus: string;
     description: string;
-    published: boolean;
   }) =>
     request<{ ok: boolean; id: number }>('/api/teacher/assessments', {
       method: 'POST',
@@ -127,13 +130,13 @@ export const api = {
     id: number,
     payload: Partial<{
       title: string;
+      assessmentType: AssessmentType;
       category: string;
       assessmentDate: string;
       term: string;
       maxScore: number;
       topicFocus: string;
       description: string;
-      published: boolean;
     }>
   ) =>
     request<{ ok: boolean }>(`/api/teacher/assessments/${id}`, {
@@ -176,10 +179,31 @@ export const api = {
       body: JSON.stringify({ updates }),
     }),
 
-  // Students & Classes
-  getStudentProfile: (studentId: number) =>
-    request<StudentProfileResponse>(`/api/teacher/students/${studentId}`),
+  // Question & Skill Breakdown
+  saveAssessmentQuestions: (
+    assessmentId: number,
+    questions: Array<{ id?: number; label: string; maxMarks: number; skillTag: string }>,
+    syncMaxScore = true
+  ) =>
+    request<{ ok: boolean; questions: AssessmentQuestion[] }>(
+      `/api/teacher/assessments/${assessmentId}/questions`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ questions, syncMaxScore }),
+      }
+    ),
 
+  saveQuestionScores: (
+    assessmentId: number,
+    scores: Array<{ questionId: number; studentId: number; marks: number | null }>,
+    autoSumTotals = true
+  ) =>
+    request<{ ok: boolean }>(`/api/teacher/assessments/${assessmentId}/question-scores`, {
+      method: 'PUT',
+      body: JSON.stringify({ scores, autoSumTotals }),
+    }),
+
+  // Classes & Students
   createClass: (payload: { name: string; yearLevel: string; term: string }) =>
     request<{ ok: boolean; id: number }>('/api/teacher/classes', {
       method: 'POST',
@@ -195,80 +219,47 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  createStudent: (payload: {
-    classId: number;
-    name: string;
-    studentCode?: string;
-    pin?: string;
-  }) =>
-    request<{ ok: boolean; student: { id: number; name: string; student_code: string; pin: string } }>(
-      '/api/teacher/students',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+  deleteClass: (id: number) =>
+    request<{ ok: boolean }>(`/api/teacher/classes/${id}`, { method: 'DELETE' }),
 
-  bulkImportStudents: (
-    classId: number,
-    rows: Array<{ name: string; studentCode?: string; pin?: string }>
-  ) =>
-    request<{
-      ok: boolean;
-      created: Array<{ name: string; student_code: string; pin: string }>;
-      skipped: string[];
-    }>('/api/teacher/students/bulk', {
+  getStudentProfile: (studentId: number) =>
+    request<StudentProfileResponse>(`/api/teacher/students/${studentId}`),
+
+  createStudent: (payload: { classId: number; name: string; pronouns?: string }) =>
+    request<{ ok: boolean; id: number; name: string }>('/api/teacher/students', {
       method: 'POST',
-      body: JSON.stringify({ classId, rows }),
+      body: JSON.stringify(payload),
+    }),
+
+  bulkImportStudents: (classId: number, names: string[]) =>
+    request<{ ok: boolean; count: number }>('/api/teacher/students/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ classId, names }),
     }),
 
   updateStudent: (
     id: number,
-    payload: Partial<{
-      name: string;
-      classId: number;
-      studentCode: string;
-      pronouns: string;
-      active: boolean;
-    }>
+    payload: Partial<{ name: string; classId: number; pronouns: string; active: boolean }>
   ) =>
     request<{ ok: boolean }>(`/api/teacher/students/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
-  resetStudentPin: (id: number, pin?: string) =>
-    request<{ ok: boolean; pin: string }>(`/api/teacher/students/${id}/reset-pin`, {
-      method: 'POST',
-      body: JSON.stringify({ pin }),
-    }),
-
   deleteStudent: (id: number) =>
     request<{ ok: boolean }>(`/api/teacher/students/${id}`, { method: 'DELETE' }),
 
   // General Notes
-  createStudentNote: (
-    studentId: number,
-    payload: { title: string; body: string; term?: string; published?: boolean }
-  ) =>
+  createStudentNote: (studentId: number, payload: { title: string; body: string; term?: string }) =>
     request<{ ok: boolean; id: number }>(`/api/teacher/students/${studentId}/notes`, {
       method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  updateNote: (
-    noteId: number,
-    payload: Partial<{ title: string; body: string; term: string; published: boolean }>
-  ) =>
-    request<{ ok: boolean }>(`/api/teacher/notes/${noteId}`, {
-      method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
   deleteNote: (noteId: number) =>
     request<{ ok: boolean }>(`/api/teacher/notes/${noteId}`, { method: 'DELETE' }),
 
-  // Templates
+  // Comment Bank
   createTemplate: (payload: {
     label: string;
     body: string;
@@ -297,20 +288,28 @@ export const api = {
   deleteTemplate: (id: number) =>
     request<{ ok: boolean }>(`/api/teacher/templates/${id}`, { method: 'DELETE' }),
 
-  // Gemini AI & Reports
-  saveAiConfig: (payload: { apiKey?: string; clearKey?: boolean; model?: string }) =>
+  // AI & Reports
+  saveAiConfig: (payload: {
+    provider?: AiProvider;
+    apiKey?: string;
+    clearKey?: boolean;
+    model?: string;
+  }) =>
     request<{ ok: boolean; ai: AiStatus }>('/api/teacher/ai/config', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  testAiConnection: (payload?: { apiKey?: string; model?: string }) =>
-    request<{ ok: boolean; model: string; reply: string }>('/api/teacher/ai/test', {
-      method: 'POST',
-      body: JSON.stringify(payload ?? {}),
-    }),
+  testAiConnection: (payload?: { provider?: AiProvider; apiKey?: string; model?: string }) =>
+    request<{ ok: boolean; provider: AiProvider; model: string; reply: string }>(
+      '/api/teacher/ai/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
 
-  generateStudentReport: (payload: {
+  buildReportPrompt: (payload: {
     studentId: number;
     term: string;
     pronouns: string;
@@ -320,6 +319,25 @@ export const api = {
     homeworkRating: string;
     participationRating: string;
     teacherNotes: string;
+    reportTemplate: string;
+  }) =>
+    request<{ ok: boolean; prompt: string }>('/api/teacher/ai/build-report-prompt', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  generateStudentReport: (payload: {
+    studentId: number;
+    provider?: AiProvider;
+    term: string;
+    pronouns: string;
+    tone: 'formal' | 'encouraging' | 'concise';
+    length: 'short' | 'standard' | 'detailed';
+    effortRating: string;
+    homeworkRating: string;
+    participationRating: string;
+    teacherNotes: string;
+    reportTemplate: string;
   }) =>
     request<{
       ok: boolean;
@@ -371,7 +389,6 @@ export const api = {
     teacherInputs: string;
     tone: string;
     modelUsed: string;
-    published: boolean;
   }) =>
     request<{ ok: boolean; id: number }>('/api/teacher/reports', {
       method: 'POST',
@@ -393,7 +410,6 @@ export const api = {
       teacherInputs: string;
       tone: string;
       modelUsed: string;
-      published: boolean;
     }>
   ) =>
     request<{ ok: boolean }>(`/api/teacher/reports/${id}`, {

@@ -1,14 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { api, type BootstrapResponse } from './api';
+import { api } from './api';
 import type { AuthState } from './types';
 import { LoginPage } from './pages/LoginPage';
-import { StudentPortal } from './pages/StudentPortal';
 import { TeacherDashboard } from './pages/TeacherDashboard';
 import { ToastContainer, type ToastMessage } from './components/Toast';
 
 export default function App() {
-  const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -18,7 +16,7 @@ export default function App() {
     setToasts((prev) => [...prev, { id, type, text }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3800);
+    }, 4000);
   }, []);
 
   const dismissToast = useCallback((id: number) => {
@@ -28,15 +26,9 @@ export default function App() {
   const loadBootstrap = useCallback(async () => {
     try {
       const res = await api.bootstrap();
-      setBootstrap(res);
-      setAuth({
-        authenticated: res.authenticated,
-        role: res.role,
-        student: res.student,
-        settings: res.settings,
-      });
+      setAuth(res);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Cannot reach feedback server.');
+      notify('error', err instanceof Error ? err.message : 'Cannot reach server.');
     } finally {
       setLoading(false);
     }
@@ -50,7 +42,7 @@ export default function App() {
     try {
       await api.logout();
     } catch {
-      // ignore logout error
+      // ignore
     }
     notify('success', 'Signed out.');
     await loadBootstrap();
@@ -68,14 +60,8 @@ export default function App() {
     <>
       {auth?.authenticated && auth.role === 'teacher' ? (
         <TeacherDashboard onLogout={handleLogout} notify={notify} />
-      ) : auth?.authenticated && auth.role === 'student' ? (
-        <StudentPortal onLogout={handleLogout} notify={notify} />
-      ) : bootstrap ? (
-        <LoginPage
-          bootstrap={bootstrap}
-          onSuccess={(nextAuth) => setAuth(nextAuth)}
-          notify={notify}
-        />
+      ) : auth ? (
+        <LoginPage auth={auth} onSuccess={(nextAuth) => setAuth(nextAuth)} />
       ) : (
         <div className="flex min-h-screen items-center justify-center bg-[#F6F7F9] p-6 text-center">
           <div className="rounded-2xl bg-white p-6 shadow-xs ring-1 ring-slate-900/[0.06]">

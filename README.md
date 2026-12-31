@@ -1,54 +1,36 @@
-# Scotch Maths Feedback
+# Scotch Maths Analytics & AI Report Workspace
 
 **Live Public Site**: https://scotch-maths-feedback.loud-eals-v48.workers.dev  
 **GitHub Repository**: https://github.com/keyang20010703-stack/scotch-maths-feedback
 
-A clean, private student assessment score and feedback portal built for a Scotch College mathematics teacher. Teachers record exam/test scores, write structured feedback (teacher comment, strengths, next steps), reuse Maths comment bank chips, and publish results when ready. Students sign in privately with their personal Student Code & PIN to view **only their own** scores, progress chart, and teacher feedback.
+A clean, 100% English **Teacher-Only** assessment analytics and AI report platform built for a Scotch College Mathematics teacher. Create unlimited classes, import students by name only (no Student IDs), track **Summative** vs **Formative** assessments, compute live class statistics (Mean, Median, Q1/Q3, Top 15% / Middle 70% / Bottom 15% bands, Z-scores), optionally log question-by-question & skill mastery with colour-coded heatmaps + **Zone of Proximal Development (ZPD)** visual diagnostics, and generate Australian-English student reports using 3 flexible AI options.
 
 ## Tech Stack
 
 - **Frontend**: React 19, TypeScript, Tailwind CSS v4, Vite, Lucide icons (`src/`)
 - **Backend**: Cloudflare Workers + Hono (`worker/`)
-- **Database**: Cloudflare D1 (SQLite) (`migrations/0001_init.sql`)
-- **Hosting**: Cloudflare Workers Static Assets + D1
+- **Database**: Cloudflare D1 (SQLite) (`migrations/`)
+- **AI Engines**: Cloudflare Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast` free tier), Google Gemini API (`@google/genai` Interactions API with `store: false`), and 1-click Copy Prompt for Gemini Web
 
-## Privacy & Security
+## Key Features
 
-- Passcodes and student PINs are salted & hashed with PBKDF2-SHA256 (`crypto.subtle`).
-- Sessions are stored in D1 with `HttpOnly`, `SameSite=Lax`, `Secure` cookies.
-- Every student API endpoint strictly filters by the authenticated `session.studentId` on the server — students can never read another student's scores, feedback, or notes.
-- Draft assessments stay hidden until the teacher clicks **Publish to Students**.
-- Students can update their own PIN anytime; teachers can reset forgotten PINs in 1 click.
+- **Classes Hub (`Classes`)**: Create, edit, and delete unlimited custom classes; click any class to inspect **Summative / Formative / All** class stats, student rankings, mean Z-scores, and full assessment history.
+- **Assessments (`Assessments`)**: Separate **Summative** (counts toward grades/rankings) and **Formative** (practice/diagnostic) alongside categories (`Topic Test`, `Quiz`, `Mid-Term Exam`, `End-of-Term Exam`, `Assignment`, `Investigation`). Under *All Classes*, assessments are cleanly grouped by class tiles.
+- **Quick Score Sheet**: Sort by Last Name (A–Z / Z–A), First Name, Score / % (High–Low / Low–High), or Z-Score. Live **Mean**, **Median (Q2)**, **Q1 / Q3**, **SD**, **Top 15% / Middle 70% / Bottom 15%** bands, and individual **Z-scores**.
+- **Optional Question & Skill Breakdown + ZPD Analytics**: Configure questions (`Q1`, max marks, skill tag), log per-student marks in a colour-coded mastery heatmap (`< 50%` flagged red, auto-sums into total scores while remaining manually overridable), and view automatic **By Skill** / **By Question** full-marks bar charts plus **Zone of Proximal Development (ZPD)** diagnostics.
+- **Name-Only Student Roster (`Students`)**: Add or bulk-import students by pasting names (`First Last` or `Last, First`) — zero Student IDs or PINs needed.
+- **3-Mode AI Report Studio (`AI Reports`)**:
+  1. **Built-in Free AI** (Cloudflare Workers AI Llama 3.3 70B — works immediately with zero API key).
+  2. **Google Gemini API Key** (optional custom key in Settings: `gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`).
+  3. **1-Click "Copy Prompt & Open Gemini Web"** (use a consumer `gemini.google.com` subscription directly).
+  - Includes editable **Custom School Report Format / Guidelines**, 1-click **Copy Narrative**, and **Print / Save as PDF**.
 
-## Features
-
-- **Student Portal** (`Student Code` + `Personal PIN`)
-  - Personal average, published assessment count, and unread feedback indicator
-  - Personal score progression chart (SVG)
-  - Clean assessment cards showing score, percentage, optional letter grade, progress badge, teacher feedback, *What Went Well*, and *Focus for Next Time*
-  - Published **Term Reports** tab with print / Save as PDF report card layout
-  - Mark as Read + optional private reflection/goal reply to the teacher
-  - Private Teacher Notes tab & self-service Change PIN
-- **Teacher Portal** (`Teacher Passcode`)
-  - **Assessments**: Create/edit assessments, Draft vs Published toggle, **Split Marking & Feedback Workspace** (`Ctrl+Enter` Save & Next Student), 1-click **Draft with Gemini** assistant, **Quick Score Sheet** for fast bulk score entry, 1-click Maths Comment Bank chips, and CSV export
-  - **Students**: Class filter, individual student profile & score trend chart, private general progress notes, add single student, bulk import with auto-generated unique 4-digit PINs + downloadable Login Slips CSV, 1-click PIN reset, class management
-  - **AI Reports (Gemini)**: Synthesise any student's term scores, comments, and classroom habits (Effort, Homework, Participation) into an Australian-English formal school report using your own Gemini API quota (`@google/genai` Interactions API with `store: false` privacy), edit, 1-click copy, print/PDF, and optionally publish privately to the student
-  - **Comments**: Customizable reusable Maths feedback snippets (*Feedback*, *What Went Well*, *Next Steps*)
-  - **Settings**: Gemini API key & model selection (`gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`) with connection test, branding, sign-in privacy toggles, letter grade display toggle, teacher passcode change, and full JSON backup export (excludes PIN hashes & API keys)
-
-## Local Development
+## Deployment (Cloudflare Workers + D1 + Workers AI)
 
 ```bash
 npm install
-npm run db:migrate:local
-npm run dev
-```
-
-## Deployment (Cloudflare Workers + D1)
-
-```bash
 npm run db:migrate:remote
 npm run deploy
 ```
 
-> **Before real classroom use**: Sign in to the Teacher Portal → **Settings** to change the default teacher passcode (`scotch2026`) and uncheck *"Show demo quick-login links on sign-in page"*.
+> Default teacher passcode: `scotch2026` (changeable anytime under **Settings**).

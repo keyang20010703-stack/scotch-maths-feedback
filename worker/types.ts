@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
+  AI?: Ai;
   GEMINI_API_KEY?: string;
 }
 
@@ -14,15 +15,20 @@ export interface PublicSettings {
   portalName: string;
   teacherName: string;
   currentTerm: string;
-  allowNamePicker: boolean;
   showGradeBands: boolean;
-  allowStudentReflection: boolean;
-  showDemoHint: boolean;
+  reportTemplate: string;
 }
 
+export type AiProvider = 'cloudflare' | 'gemini';
+
 export interface AiStatus {
-  configured: boolean;
-  source: 'settings' | 'secret' | 'none';
-  keyPreview: string | null;
-  model: string;
+  provider: AiProvider;
+  cloudflareAvailable: boolean;
+  cloudflareModel: string;
+  geminiConfigured: boolean;
+  geminiSource: 'settings' | 'secret' | 'none';
+  geminiKeyPreview: string | null;
+  geminiModel: string;
+  activeReady: boolean;
+  activeLabel: string;
 }

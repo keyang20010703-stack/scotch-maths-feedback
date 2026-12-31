@@ -1,4 +1,5 @@
 import { hashSecret } from './auth';
+import { DEFAULT_REPORT_TEMPLATE } from './ai';
 import type { PublicSettings } from './types';
 
 export async function getSetting(db: D1Database, key: string, fallback = ''): Promise<string> {
@@ -22,8 +23,7 @@ export async function getPublicSettings(db: D1Database): Promise<PublicSettings>
   const { results } = await db
     .prepare(
       `SELECT key, value FROM settings WHERE key IN (
-        'portal_name', 'teacher_name', 'current_term',
-        'allow_name_picker', 'show_grade_bands', 'allow_student_reflection', 'show_demo_hint'
+        'portal_name', 'teacher_name', 'current_term', 'show_grade_bands', 'report_template'
       )`
     )
     .all<{ key: string; value: string }>();
@@ -33,10 +33,8 @@ export async function getPublicSettings(db: D1Database): Promise<PublicSettings>
     portalName: map.get('portal_name') || 'Scotch Maths Feedback',
     teacherName: map.get('teacher_name') || 'Scotch College Mathematics',
     currentTerm: map.get('current_term') || 'Term 1, 2026',
-    allowNamePicker: (map.get('allow_name_picker') ?? 'false') === 'true',
     showGradeBands: (map.get('show_grade_bands') ?? 'true') === 'true',
-    allowStudentReflection: (map.get('allow_student_reflection') ?? 'true') === 'true',
-    showDemoHint: (map.get('show_demo_hint') ?? 'false') === 'true',
+    reportTemplate: map.get('report_template') ?? DEFAULT_REPORT_TEMPLATE,
   };
 }
 
@@ -52,16 +50,13 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
       db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('portal_name', 'Scotch Maths Feedback'),
       db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('teacher_name', 'Scotch College Mathematics'),
       db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('current_term', 'Term 1, 2026'),
-      db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('allow_name_picker', 'false'),
       db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('show_grade_bands', 'true'),
-      db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('allow_student_reflection', 'true'),
-      db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('show_demo_hint', 'false'),
+      db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('ai_provider', 'cloudflare'),
+      db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('report_template', DEFAULT_REPORT_TEMPLATE),
       db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind('teacher_passcode_hash', passHash),
     ]);
   }
 
-  // Seed reusable Maths comment bank snippets once on a brand-new database.
-  // Classes, assessments, and students are intentionally left empty for the teacher to add.
   const templatesSeeded = await getSetting(db, 'templates_seeded');
   if (!templatesSeeded) {
     const existingTemplates = await db
@@ -72,7 +67,7 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
       const templates = [
         {
           label: 'Clear working out',
-          body: 'Very clear, step-by-step mathematical working made your reasoning easy to follow.',
+          body: 'Very clear, step-by-step mathematical working made reasoning easy to follow.',
           target: 'strengths',
           category: 'Working & Communication',
           sort: 1,
@@ -93,66 +88,52 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
         },
         {
           label: 'Great improvement',
-          body: 'Noticeable improvement compared to the previous assessment — your consistent revision is paying off.',
+          body: 'Noticeable improvement compared to the previous assessment — consistent revision is paying off.',
           target: 'comment',
           category: 'Growth & Effort',
           sort: 4,
         },
         {
           label: 'Solid foundational mastery',
-          body: 'You demonstrated a reliable grasp of the core skills across Section A and Section B.',
+          body: 'Demonstrated a reliable grasp of core mathematical skills across the paper.',
           target: 'comment',
           category: 'General',
           sort: 5,
-        },
-        {
-          label: 'Encouraging effort',
-          body: 'Good persistence on the extended questions. Keep building confidence by checking each step.',
-          target: 'comment',
-          category: 'Growth & Effort',
-          sort: 6,
         },
         {
           label: 'Check negative signs',
           body: 'Double-check negative signs when expanding brackets or moving terms across the equals sign.',
           target: 'next_steps',
           category: 'Algebra',
-          sort: 7,
+          sort: 6,
         },
         {
           label: 'Show intermediate steps',
-          body: 'Write down each intermediate line of working so you can earn method marks even if an arithmetic slip occurs.',
+          body: 'Write down each intermediate line of working to earn method marks even if an arithmetic slip occurs.',
           target: 'next_steps',
           category: 'Working & Communication',
-          sort: 8,
+          sort: 7,
         },
         {
           label: 'Include units & rounding',
-          body: 'Remember to include correct units and check the required decimal places or significant figures.',
+          body: 'Remember to include correct units and check required decimal places or significant figures.',
           target: 'next_steps',
           category: 'Measurement & Accuracy',
-          sort: 9,
+          sort: 8,
         },
         {
           label: 'Practise worded problems',
           body: 'Underline key information in worded questions and define a variable before writing an equation.',
           target: 'next_steps',
           category: 'Problem Solving',
-          sort: 10,
+          sort: 9,
         },
         {
           label: 'Review fractions & ratios',
           body: 'Revisit simplifying fractions and common denominators before the next topic test.',
           target: 'next_steps',
           category: 'Number',
-          sort: 11,
-        },
-        {
-          label: 'Pace & time check',
-          body: 'Allow 5 minutes at the end to verify answers by substituting back into the original equation.',
-          target: 'next_steps',
-          category: 'Exam Technique',
-          sort: 12,
+          sort: 10,
         },
       ];
 

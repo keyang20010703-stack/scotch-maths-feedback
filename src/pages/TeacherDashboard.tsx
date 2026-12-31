@@ -2,41 +2,54 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   BookOpenCheck,
   ClipboardList,
+  FolderKanban,
   LogOut,
-  MessageSquareQuote,
   RefreshCw,
   Settings,
   Sparkles,
   Users,
 } from 'lucide-react';
 import { api } from '../api';
-import type { TeacherOverview } from '../types';
+import type { ClassRecord, TeacherOverview } from '../types';
+import { ClassesTab } from '../components/teacher/ClassesTab';
 import { AssessmentsTab } from '../components/teacher/AssessmentsTab';
 import { StudentsTab } from '../components/teacher/StudentsTab';
 import { ReportsTab } from '../components/teacher/ReportsTab';
-import { TemplatesTab } from '../components/teacher/TemplatesTab';
 import { SettingsTab } from '../components/teacher/SettingsTab';
+import { Modal } from '../components/Modal';
 
 interface TeacherDashboardProps {
   onLogout: () => void;
   notify: (type: 'success' | 'error', text: string) => void;
 }
 
-type TeacherTab = 'assessments' | 'students' | 'reports' | 'templates' | 'settings';
+type TeacherTab = 'classes' | 'assessments' | 'students' | 'reports' | 'settings';
 
 export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, notify }) => {
   const [data, setData] = useState<TeacherOverview | null>(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<TeacherTab>('assessments');
+  const [activeTab, setActiveTab] = useState<TeacherTab>('classes');
   const [selectedClassId, setSelectedClassId] = useState<number | 'all'>('all');
+
+  const [openClassId, setOpenClassId] = useState<number | null>(null);
   const [openAssessmentId, setOpenAssessmentId] = useState<number | null>(null);
+  const [pendingCreateClassId, setPendingCreateClassId] = useState<number | null>(null);
+  const [reportTargetStudentId, setReportTargetStudentId] = useState<number | null>(null);
+
+  // Global Create / Edit Class Modal (accessible from Classes, Assessments, Students!)
+  const [classModalOpen, setClassModalOpen] = useState(false);
+  const [editingClass, setEditingClass] = useState<ClassRecord | null>(null);
+  const [clsName, setClsName] = useState('');
+  const [clsYear, setClsYear] = useState('Year 7');
+  const [clsTerm, setClsTerm] = useState('Term 1, 2026');
+  const [savingClass, setSavingClass] = useState(false);
 
   const loadOverview = useCallback(async () => {
     try {
       const res = await api.teacherOverview();
       setData(res);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to load dashboard.');
+      notify('error', err instanceof Error ? err.message : 'Failed to load workspace.');
     } finally {
       setLoading(false);
     }
@@ -45,6 +58,46 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
+
+  const openClassModal = (editing: ClassRecord | null = null) => {
+    setEditingClass(editing);
+    setClsName(editing ? editing.name : '');
+    setClsYear(editing ? editing.year_level : 'Year 7');
+    setClsTerm(editing ? editing.term : data?.settings.currentTerm || 'Term 1, 2026');
+    setClassModalOpen(true);
+  };
+
+  const handleSaveClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clsName.trim()) return;
+    setSavingClass(true);
+    try {
+      if (editingClass) {
+        await api.updateClass(editingClass.id, {
+          name: clsName.trim(),
+          yearLevel: clsYear,
+          term: clsTerm.trim(),
+        });
+        notify('success', `Updated ${clsName.trim()}.`);
+      } else {
+        const res = await api.createClass({
+          name: clsName.trim(),
+          yearLevel: clsYear,
+          term: clsTerm.trim(),
+        });
+        notify('success', `Created class "${clsName.trim()}".`);
+        if (activeTab === 'classes') {
+          setOpenClassId(res.id);
+        }
+      }
+      setClassModalOpen(false);
+      await loadOverview();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not save class.');
+    } finally {
+      setSavingClass(false);
+    }
+  };
 
   if (loading || !data) {
     return (
@@ -55,22 +108,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
   }
 
   const { stats, classes, students, assessments, templates, settings, ai } = data;
-  const readRate =
-    stats.publishedEntries > 0
-      ? Math.round((stats.readEntries / stats.publishedEntries) * 100)
-      : null;
 
   const navItems = [
-    {
-      id: 'assessments' as const,
-      label: 'Assessments',
-      Icon: ClipboardList,
-      badge: stats.draftAssessments > 0 ? stats.draftAssessments : null,
-    },
-    { id: 'students' as const, label: 'Students', Icon: Users, badge: null },
-    { id: 'reports' as const, label: 'AI Reports', Icon: Sparkles, badge: null },
-    { id: 'templates' as const, label: 'Comments', Icon: MessageSquareQuote, badge: null },
-    { id: 'settings' as const, label: 'Settings', Icon: Settings, badge: null },
+    { id: 'classes' as const, label: 'Classes', Icon: FolderKanban },
+    { id: 'assessments' as const, label: 'Assessments', Icon: ClipboardList },
+    { id: 'students' as const, label: 'Students', Icon: Users },
+    { id: 'reports' as const, label: 'AI Reports', Icon: Sparkles },
+    { id: 'settings' as const, label: 'Settings', Icon: Settings },
   ];
 
   const handleOpenAssessment = (id: number | null) => {
@@ -80,14 +124,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
     }
   };
 
-  const handleOpenSettings = () => {
-    setOpenAssessmentId(null);
-    setActiveTab('settings');
+  const handleOpenClassHub = (classId: number) => {
+    setOpenClassId(classId);
+    setActiveTab('classes');
   };
 
-  const handleOpenStudents = () => {
+  const handleCreateAssessmentForClass = (classId: number) => {
     setOpenAssessmentId(null);
-    setActiveTab('students');
+    setPendingCreateClassId(classId);
+    setActiveTab('assessments');
+  };
+
+  const handleOpenReportForStudent = (studentId: number) => {
+    setReportTargetStudentId(studentId);
+    setActiveTab('reports');
   };
 
   return (
@@ -95,9 +145,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
       {/* Slim Top Bar */}
       <header className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          {/* Brand */}
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-900 text-white">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#9B1C2E] text-white">
               <BookOpenCheck className="h-4 w-4" />
             </div>
             <div className="hidden sm:block">
@@ -107,15 +156,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
             </div>
           </div>
 
-          {/* Center Tabs */}
           <nav className="hidden items-center gap-1 rounded-xl bg-slate-100 p-1 md:flex">
-            {navItems.map(({ id, label, Icon, badge }) => (
+            {navItems.map(({ id, label, Icon }) => (
               <button
                 key={id}
                 type="button"
                 onClick={() => {
                   setActiveTab(id);
                   if (id !== 'assessments') setOpenAssessmentId(null);
+                  if (id !== 'classes') setOpenClassId(null);
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                   activeTab === id
@@ -123,25 +172,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <Icon
-                  className={`h-3.5 w-3.5 ${
-                    id === 'reports' ? 'text-[#9B1C2E]' : ''
-                  }`}
-                />
+                <Icon className={`h-3.5 w-3.5 ${id === 'reports' ? 'text-[#9B1C2E]' : ''}`} />
                 {label}
-                {badge !== null && (
-                  <span
-                    className="font-mono-num rounded-full bg-slate-200 px-1.5 py-0.2 text-[10px] text-slate-700"
-                    title={`${badge} draft assessment${badge === 1 ? '' : 's'}`}
-                  >
-                    {badge}
-                  </span>
-                )}
               </button>
             ))}
           </nav>
 
-          {/* Right Controls */}
           <div className="flex items-center gap-2">
             {((activeTab === 'assessments' && openAssessmentId === null) ||
               activeTab === 'students' ||
@@ -191,6 +227,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
               onClick={() => {
                 setActiveTab(id);
                 if (id !== 'assessments') setOpenAssessmentId(null);
+                if (id !== 'classes') setOpenClassId(null);
               }}
               className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold ${
                 activeTab === id ? 'bg-slate-900 text-white' : 'text-slate-600'
@@ -203,34 +240,51 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
       </header>
 
       <main className="mx-auto max-w-6xl space-y-5 px-4 pt-6 sm:px-6">
-        {/* Compact Overview Metrics (shown on Assessments list) */}
-        {activeTab === 'assessments' && openAssessmentId === null && (
+        {/* Top Overview KPI Strip (shown on top-level Classes or Assessments overview) */}
+        {((activeTab === 'classes' && openClassId === null) ||
+          (activeTab === 'assessments' && openAssessmentId === null)) && (
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div className="rounded-2xl bg-white px-4 py-3.5 ring-1 ring-slate-900/[0.06]">
-              <p className="text-xs font-medium text-slate-500">Published Assessments</p>
+              <p className="text-xs font-medium text-slate-500">Classes</p>
               <p className="font-display font-mono-num mt-1 text-xl font-bold text-slate-900">
-                {stats.publishedAssessments}
+                {stats.totalClasses}
               </p>
             </div>
             <div className="rounded-2xl bg-white px-4 py-3.5 ring-1 ring-slate-900/[0.06]">
-              <p className="text-xs font-medium text-slate-500">Drafts in Marking</p>
-              <p className="font-display font-mono-num mt-1 text-xl font-bold text-[#9B1C2E]">
-                {stats.draftAssessments}
-              </p>
-            </div>
-            <div className="rounded-2xl bg-white px-4 py-3.5 ring-1 ring-slate-900/[0.06]">
-              <p className="text-xs font-medium text-slate-500">Active Students</p>
+              <p className="text-xs font-medium text-slate-500">Students</p>
               <p className="font-display font-mono-num mt-1 text-xl font-bold text-slate-900">
-                {stats.activeStudents}
+                {stats.totalStudents}
               </p>
             </div>
             <div className="rounded-2xl bg-white px-4 py-3.5 ring-1 ring-slate-900/[0.06]">
-              <p className="text-xs font-medium text-slate-500">Feedback Read Rate</p>
-              <p className="font-display font-mono-num mt-1 text-xl font-bold text-emerald-700">
-                {readRate !== null ? `${readRate}%` : '—'}
+              <p className="text-xs font-medium text-slate-500">Summative / Formative</p>
+              <p className="font-display font-mono-num mt-1 text-xl font-bold text-slate-900">
+                <span className="text-[#9B1C2E]">{stats.summativeAssessments}</span>
+                <span className="mx-1 text-sm font-normal text-slate-300">/</span>
+                <span className="text-sky-700">{stats.formativeAssessments}</span>
+              </p>
+            </div>
+            <div className="rounded-2xl bg-white px-4 py-3.5 ring-1 ring-slate-900/[0.06]">
+              <p className="text-xs font-medium text-slate-500">Saved AI Reports</p>
+              <p className="font-display font-mono-num mt-1 text-xl font-bold text-slate-900">
+                {stats.totalReports}
               </p>
             </div>
           </div>
+        )}
+
+        {activeTab === 'classes' && (
+          <ClassesTab
+            classes={classes}
+            settings={settings}
+            openClassId={openClassId}
+            onOpenClass={setOpenClassId}
+            onOpenAssessment={handleOpenAssessment}
+            onCreateAssessmentForClass={handleCreateAssessmentForClass}
+            onOpenClassModal={openClassModal}
+            onRefresh={loadOverview}
+            notify={notify}
+          />
         )}
 
         {activeTab === 'assessments' && (
@@ -240,11 +294,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
             templates={templates}
             settings={settings}
             ai={ai}
-            onOpenSettings={handleOpenSettings}
-            onOpenStudents={handleOpenStudents}
             selectedClassId={selectedClassId}
             openAssessmentId={openAssessmentId}
+            pendingCreateClassId={pendingCreateClassId}
+            onClearPendingCreate={() => setPendingCreateClassId(null)}
             onOpenAssessment={handleOpenAssessment}
+            onOpenClassModal={() => openClassModal(null)}
+            onOpenClassHub={handleOpenClassHub}
+            onOpenSettings={() => {
+              setOpenAssessmentId(null);
+              setActiveTab('settings');
+            }}
             onRefresh={loadOverview}
             notify={notify}
           />
@@ -256,7 +316,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
             students={students}
             settings={settings}
             selectedClassId={selectedClassId}
+            onOpenClassModal={() => openClassModal(null)}
             onOpenAssessment={handleOpenAssessment}
+            onOpenReportForStudent={handleOpenReportForStudent}
             onRefresh={loadOverview}
             notify={notify}
           />
@@ -268,21 +330,90 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ onLogout, no
             settings={settings}
             ai={ai}
             selectedClassId={selectedClassId}
-            onOpenSettings={handleOpenSettings}
-            onOpenStudents={handleOpenStudents}
+            initialStudentId={reportTargetStudentId}
+            onClearInitialStudent={() => setReportTargetStudentId(null)}
+            onOpenSettings={() => setActiveTab('settings')}
+            onOpenStudents={() => setActiveTab('students')}
             onRefresh={loadOverview}
             notify={notify}
           />
         )}
 
-        {activeTab === 'templates' && (
-          <TemplatesTab templates={templates} onRefresh={loadOverview} notify={notify} />
-        )}
-
         {activeTab === 'settings' && (
-          <SettingsTab settings={settings} ai={ai} onRefresh={loadOverview} notify={notify} />
+          <SettingsTab
+            settings={settings}
+            ai={ai}
+            templates={templates}
+            onRefresh={loadOverview}
+            notify={notify}
+          />
         )}
       </main>
+
+      {/* Global Create / Edit Class Modal */}
+      <Modal
+        open={classModalOpen}
+        onClose={() => setClassModalOpen(false)}
+        title={editingClass ? 'Edit Class' : 'Create New Class'}
+        subtitle="Add any class you teach — e.g. Year 7 Maths (7M1), Year 10 Methods (10MA)."
+      >
+        <form onSubmit={handleSaveClass} className="space-y-4">
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-slate-600">Class Name</label>
+            <input
+              type="text"
+              required
+              autoFocus
+              value={clsName}
+              onChange={(e) => setClsName(e.target.value)}
+              placeholder="e.g. Year 8 Maths (8M2)"
+              className="w-full rounded-xl bg-slate-50 px-3.5 py-2 text-sm text-slate-900 ring-1 ring-slate-200 focus:bg-white focus:ring-[#9B1C2E] focus:outline-none"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-600">Year Level</label>
+              <select
+                value={clsYear}
+                onChange={(e) => setClsYear(e.target.value)}
+                className="w-full rounded-xl bg-slate-50 px-3 py-2 text-sm ring-1 ring-slate-200 focus:bg-white focus:ring-[#9B1C2E] focus:outline-none"
+              >
+                {['Year 7', 'Year 8', 'Year 9', 'Year 10', 'Year 11', 'Year 12', 'Other'].map((y) => (
+                  <option key={y} value={y}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-600">Term / Year</label>
+              <input
+                type="text"
+                value={clsTerm}
+                onChange={(e) => setClsTerm(e.target.value)}
+                placeholder="Term 1, 2026"
+                className="w-full rounded-xl bg-slate-50 px-3 py-2 text-sm ring-1 ring-slate-200 focus:bg-white focus:ring-[#9B1C2E] focus:outline-none"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setClassModalOpen(false)}
+              className="rounded-xl px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingClass}
+              className="rounded-xl bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#821626] disabled:opacity-50"
+            >
+              {savingClass ? 'Saving...' : editingClass ? 'Save Changes' : 'Create Class'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

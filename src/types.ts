@@ -1,35 +1,31 @@
+export type AssessmentType = 'summative' | 'formative';
+export type CohortBand = 'Top 15%' | 'Middle 70%' | 'Bottom 15%' | '';
+export type AiProvider = 'cloudflare' | 'gemini';
+export type MasteryLevel = '' | 'Exceeding' | 'On Track' | 'Developing' | 'Needs Support';
+
 export interface PublicSettings {
   portalName: string;
   teacherName: string;
   currentTerm: string;
-  allowNamePicker: boolean;
   showGradeBands: boolean;
-  allowStudentReflection: boolean;
-  showDemoHint: boolean;
+  reportTemplate: string;
 }
 
 export interface AiStatus {
-  configured: boolean;
-  source: 'settings' | 'secret' | 'none';
-  keyPreview: string | null;
-  model: string;
-}
-
-export interface StudentSummary {
-  id: number;
-  class_id: number;
-  class_name: string;
-  year_level: string;
-  student_code: string;
-  name: string;
-  pronouns?: string;
-  active: number;
+  provider: AiProvider;
+  cloudflareAvailable: boolean;
+  cloudflareModel: string;
+  geminiConfigured: boolean;
+  geminiSource: 'settings' | 'secret' | 'none';
+  geminiKeyPreview: string | null;
+  geminiModel: string;
+  activeReady: boolean;
+  activeLabel: string;
 }
 
 export interface AuthState {
   authenticated: boolean;
-  role: 'teacher' | 'student' | null;
-  student: StudentSummary | null;
+  role: 'teacher' | null;
   settings: PublicSettings;
 }
 
@@ -40,38 +36,42 @@ export interface ClassRecord {
   term: string;
   archived?: number;
   created_at?: string;
-  student_count?: number;
-  assessment_count?: number;
+  student_count: number;
+  assessment_count: number;
+  summative_count: number;
+  formative_count: number;
+  summative_mean: number | null;
+  summative_median: number | null;
 }
 
-export interface RosterItem {
+export interface StudentSummary {
   id: number;
   class_id: number;
-  student_code: string;
+  class_name: string;
+  year_level: string;
   name: string;
+  pronouns: string;
+  active: number;
 }
-
-export type MasteryLevel = '' | 'Exceeding' | 'On Track' | 'Developing' | 'Needs Support';
 
 export interface StudentResultItem {
   entry_id: number;
   assessment_id: number;
   title: string;
+  assessment_type: AssessmentType;
   category: string;
   assessment_date: string;
   term: string;
   max_score: number;
   topic_focus: string;
-  description?: string;
-  published?: number;
   score: number | null;
   absent: number;
   mastery_level: MasteryLevel;
   comment: string;
   strengths: string;
   next_steps: string;
-  student_read_at: string | null;
-  student_reflection: string;
+  band: CohortBand;
+  z_score: number | null;
   updated_at: string;
 }
 
@@ -80,9 +80,6 @@ export interface GeneralNoteItem {
   term: string;
   title: string;
   body: string;
-  published?: number;
-  student_read_at: string | null;
-  student_reflection: string;
   created_at: string;
   updated_at: string;
 }
@@ -102,8 +99,6 @@ export interface StudentReportItem {
   teacher_inputs?: string;
   tone?: string;
   model_used?: string;
-  published?: number;
-  student_read_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -111,10 +106,8 @@ export interface StudentReportItem {
 export interface TeacherReportRow extends StudentReportItem {
   student_id: number;
   student_name: string;
-  student_code: string;
   class_id: number;
   class_name: string;
-  published: number;
 }
 
 export interface TeacherStudentRow {
@@ -122,17 +115,20 @@ export interface TeacherStudentRow {
   class_id: number;
   class_name: string;
   year_level: string;
-  student_code: string;
   name: string;
-  pronouns?: string;
+  pronouns: string;
   active: number;
   created_at: string;
-  graded_count: number;
-  avg_percentage: number | null;
-  unread_count: number;
+  summative_count: number;
+  formative_count: number;
+  summative_avg: number | null;
+  formative_avg: number | null;
+  overall_avg: number | null;
+  percentile: number | null;
+  cohort_band: CohortBand;
+  mean_z_score: number | null;
   notes_count: number;
-  reports_count?: number;
-  latest_report_published?: number | null;
+  reports_count: number;
 }
 
 export interface TeacherAssessmentRow {
@@ -141,26 +137,43 @@ export interface TeacherAssessmentRow {
   class_name: string;
   year_level: string;
   title: string;
+  assessment_type: AssessmentType;
   category: string;
   assessment_date: string;
   term: string;
   max_score: number;
   topic_focus: string;
   description: string;
-  published: number;
   created_at: string;
   updated_at: string;
   total_students: number;
   graded_count: number;
-  feedback_count: number;
-  read_count: number;
-  avg_percentage: number | null;
+  question_count: number;
+  mean_pct: number | null;
+  median_pct: number | null;
+  q1_pct: number | null;
+  q3_pct: number | null;
+  sd_pct: number | null;
+}
+
+export interface AssessmentQuestion {
+  id: number;
+  assessment_id: number;
+  label: string;
+  max_marks: number;
+  skill_tag: string;
+  sort_order: number;
+}
+
+export interface QuestionScoreRow {
+  question_id: number;
+  student_id: number;
+  marks: number | null;
 }
 
 export interface MarkingEntryRow {
   student_id: number;
   student_name: string;
-  student_code: string;
   student_active: number;
   entry_id: number | null;
   score: number | null;
@@ -169,8 +182,6 @@ export interface MarkingEntryRow {
   comment: string;
   strengths: string;
   next_steps: string;
-  student_read_at: string | null;
-  student_reflection: string;
   updated_at: string | null;
 }
 
@@ -192,11 +203,10 @@ export interface TeacherOverview {
   templates: CommentTemplate[];
   reports: TeacherReportRow[];
   stats: {
-    activeStudents: number;
-    totalAssessments: number;
-    publishedAssessments: number;
-    draftAssessments: number;
-    publishedEntries: number;
-    readEntries: number;
+    totalClasses: number;
+    totalStudents: number;
+    summativeAssessments: number;
+    formativeAssessments: number;
+    totalReports: number;
   };
 }
